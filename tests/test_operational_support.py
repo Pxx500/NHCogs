@@ -335,6 +335,7 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         await self.support.config.error_destination.set({"guild_id": other.id, "channel_id": channel.id})
         await cog._role_analytics_startup_reconcile()
         channel.send.assert_awaited_once()
+        self.assertNotIn("Server:", channel.send.await_args.args[0])
         with closing(sqlite3.connect(self.path / "operational_errors.sqlite")) as db:
             rows = db.execute("SELECT guild_id, occurrences FROM operational_failures").fetchall()
         self.assertCountEqual(rows, [(self.guild.id, 2), (other.id, 2)])
@@ -349,6 +350,7 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
                 await self.support.report_global_error(source="A", action="b", error=RuntimeError("c"))
         (call,) = self.support.report_operational_error.await_args_list
         self.assertEqual(call.kwargs["guild_id"], 1)
+        self.assertTrue(call.kwargs["bot_wide"])
 
     async def test_undelivered_ping_notice_is_persisted_without_raising(self):
         await self.support.cog_load()

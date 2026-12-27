@@ -57,6 +57,7 @@
   "loop_lag.under_one_ms": "Callbacks under 1 ms",
   "loop_lag.other_callbacks": "Other callbacks",
   "loop_lag.unknown_callback": "unknown callback",
+  "operational_errors.server_notice": "Server: `{name}` (`{id}`)\n{content}",
   "operational_errors.context": "Context: {context}",
   "operational_errors.trace": "{exception_type}: {summary}\n",
   "operational_support.invalid_user": "Provide a user mention or user ID",

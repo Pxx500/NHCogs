@@ -169,7 +169,7 @@ class OperationalSupport(commands.Cog):
             return
         if destination and is_approved(destination["guild_id"]):
             await self.report_operational_error(
-                guild_id=destination["guild_id"], source=source, action=action, error=error
+                guild_id=destination["guild_id"], source=source, action=action, error=error, bot_wide=True
             )
 
     def schedule_error(
@@ -528,10 +528,12 @@ class OperationalSupport(commands.Cog):
         thread_id: int | None = None,
         message_id: int | None = None,
         publish: bool = True,
+        bot_wide: bool = False,
     ) -> OperationalFailure | None:
         try:
             return await self.operational_errors.report(
                 publish=publish,
+                bot_wide=bot_wide,
                 guild_id=guild_id,
                 source=source,
                 action=action,

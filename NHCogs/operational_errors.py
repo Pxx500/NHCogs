@@ -24,6 +24,14 @@ from NHCogs.storage import SQLiteConnectionManager, SQLiteStore, apply_migration
 MAX_SUMMARY_LENGTH = 1_000
 
 
+def server_notice(guild: discord.Guild, content: str) -> str:
+    """Identify the source even when two servers share a name and a destination."""
+    return discord_text(
+        "shared.operational_errors.server_notice",
+        name=guild.name.replace("`", "'"), id=guild.id, content=content,
+    )
+
+
 def _create_operational_failures(connection: sqlite3.Connection) -> None:
     connection.execute(
         """CREATE TABLE IF NOT EXISTS operational_failures (
@@ -214,6 +222,7 @@ class OperationalErrorReporter(SQLiteStore):
         thread_id: int | None = None,
         message_id: int | None = None,
         publish: bool = True,
+        bot_wide: bool = False,
     ) -> OperationalFailure | None:
         departed = self._departures[guild_id]
         if departed.is_set():
@@ -246,7 +255,7 @@ class OperationalErrorReporter(SQLiteStore):
             return failure
         trace = "".join(traceback.format_exception(type(error), error, error.__traceback__))
         try:
-            await self._publish_alert(failure, trace)
+            await self._publish_alert(failure, trace, bot_wide=bot_wide)
         except Exception:
             self._logger.exception(
                 "Failed to publish NH operational error alert for guild %s",
@@ -254,7 +263,7 @@ class OperationalErrorReporter(SQLiteStore):
             )
         return failure
 
-    async def _publish_alert(self, failure: OperationalFailure, trace: str) -> None:
+    async def _publish_alert(self, failure: OperationalFailure, trace: str, *, bot_wide: bool) -> None:
         content = discord_text(
             "shared.operational_errors.report",
             source=failure.source,
@@ -274,6 +283,7 @@ class OperationalErrorReporter(SQLiteStore):
         await self.send_alert(
             failure.guild_id,
             content,
+            bot_wide=bot_wide,
             file=discord.File(
                 io.BytesIO(payload.encode("utf-8")),
                 filename=f"nh-error-{failure.fingerprint[:12]}.txt",
@@ -319,11 +329,13 @@ class OperationalErrorReporter(SQLiteStore):
         *,
         file: discord.File | None = None,
         ping: bool = True,
+        bot_wide: bool = False,
         channel=None,
     ) -> discord.Message | None:
         """Recheck the source membership and global destination at Discord admission."""
         departed = self._departures[guild_id]
-        if not is_approved(guild_id) or self._bot.get_guild(guild_id) is None:
+        source = self._bot.get_guild(guild_id)
+        if not is_approved(guild_id) or source is None:
             return None
         destination = await self._config.error_destination()
         if not destination:
@@ -335,17 +347,17 @@ class OperationalErrorReporter(SQLiteStore):
             maintainer_id = await self._config.error_maintainer_id() if ping else None
             if await self._config.error_destination() != destination:
                 return None
-            if departed.is_set() or target_departed.is_set() or self._bot.get_guild(guild_id) is None:
+            if departed.is_set() or target_departed.is_set() or self._bot.get_guild(guild_id) is not source:
                 return None
             current = self.resolve_destination(destination, channel=channel)
             if current is None:
                 self._logger.error("Cannot publish NH operational error to an unavailable or public channel")
                 return None
-            body = content
+            body = content if bot_wide else server_notice(source, content)
             allowed_mentions = discord.AllowedMentions.none()
             if maintainer_id is not None:
                 target = current.guild.get_member(maintainer_id) or discord.Object(id=maintainer_id)
-                body = f"<@{maintainer_id}>\n{content}"
+                body = f"<@{maintainer_id}>\n{body}"
                 allowed_mentions = discord.AllowedMentions(
                     everyone=False, users=[target], roles=False, replied_user=False
                 )

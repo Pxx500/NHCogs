@@ -89,6 +89,8 @@ permission, validation, and normal operational outcomes are not reported as erro
 Set the error channel and maintainer again after upgrading. Previous per-server
 settings are ignored. Everyone who can read the chosen channel can see technical
 reports from all approved servers. Restrict its membership accordingly.
+Server-specific notices show the source server's name and ID. Bot-wide failures
+do not list a server.
 
 Only a bot owner can run [ConsoleDump](consoledump/README.md). The attachment is
 visible to readers of the private text channel where the command was invoked.

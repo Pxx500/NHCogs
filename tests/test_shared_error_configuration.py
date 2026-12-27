@@ -278,13 +278,14 @@ class SharedErrorConfigurationTests(unittest.IsolatedAsyncioTestCase):
         with shared_reporting() as module:
             ctx, maintainer = context(module)
             support = module.OperationalSupport(ctx.bot)
-            other = SimpleNamespace(id=11, default_role=object())
+            other = SimpleNamespace(id=11, name="Other", default_role=object())
             ctx.bot.get_guild = {10: ctx.guild, 11: other}.get
             await support.error_channel_set(ctx, ctx.channel)
             await support.error_maintainer_set(ctx, "30")
             await support.send_technical_alert(other.id, "From another guild")
             ctx.channel.send.assert_awaited_once()
             self.assertEqual(ctx.channel.send.await_args.kwargs["allowed_mentions"].users, [maintainer])
+            self.assertIn("Server: `Other` (`11`)", ctx.channel.send.await_args.args[0])
             ctx.channel.permissions_for = lambda role: SimpleNamespace(view_channel=role is ctx.guild.default_role)
             await support.send_technical_alert(other.id, "Now public")
             ctx.channel.send.assert_awaited_once()

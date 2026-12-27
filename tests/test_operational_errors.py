@@ -94,6 +94,7 @@ class _Channel:
 class _Guild:
     def __init__(self, channel, maintainer):
         self.id = 100
+        self.name = "Workshop"
         channel.guild = self
         self.default_role = object()
         self._channel = channel
@@ -156,6 +157,7 @@ class OperationalErrorReporterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.occurrences, 2)
         self.assertEqual(first.fingerprint, second.fingerprint)
         self.assertEqual(channel.send.await_count, 2)
+        self.assertIn("Server: `Workshop` (`100`)", channel.send.await_args.args[0])
 
     async def test_recovery_closes_the_active_fingerprint(self):
         guild_id = 100
@@ -255,7 +257,7 @@ class OperationalErrorReporterTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIs(message, channel.send.return_value)
         sent = channel.send.await_args
-        self.assertEqual(sent.args[0], "Sticky role deleted")
+        self.assertEqual(sent.args[0], "Server: `Workshop` (`100`)\nSticky role deleted")
         self.assertNotIn("<@300>", sent.args[0])
         self.assertIs(sent.kwargs["allowed_mentions"].users, False)
 
@@ -294,7 +296,7 @@ class OperationalErrorReporterTests(unittest.IsolatedAsyncioTestCase):
         sent = channel.send.await_args
         self.assertEqual(
             sent.args[0],
-            "<@300>\nStopped tracking deleted role for <@400>",
+            "<@300>\nServer: `Workshop` (`100`)\nStopped tracking deleted role for <@400>",
         )
         self.assertEqual([user.id for user in sent.kwargs["allowed_mentions"].users], [300])
 
@@ -316,7 +318,7 @@ class OperationalErrorReporterTests(unittest.IsolatedAsyncioTestCase):
             message = await reporter.send_alert(guild_id, "Sticky role deleted", ping=False)
 
         self.assertIs(message, channel.send.return_value)
-        self.assertEqual(channel.send.await_args.args[0], "Sticky role deleted")
+        self.assertEqual(channel.send.await_args.args[0], "Server: `Workshop` (`100`)\nSticky role deleted")
 
     async def test_achievement_interaction_failure_is_reported(self):
         cog = object.__new__(nhmisc.NHMisc)

@@ -35,7 +35,7 @@ from NHCogs.messages import message_doc
 from NHCogs.storage import close_sqlite_async, finish_worker
 
 from ..command_overview import send_group_overview
-from ..operational_errors import OperationalFailure
+from ..operational_errors import OperationalFailure, server_notice
 from ..operational_support import NHMISC_CONFIG_IDENTIFIER, OperationalSupport
 from ..ranked_donut_chart import OTHER_COLOR, SERIES_COLORS, render_ranked_donut_chart
 from ..role_hierarchy import require_role_below_member
@@ -250,6 +250,7 @@ class _AchievementReconciliation:
     retry_at: int = 0
     task: asyncio.Task | None = None
     message: discord.Message | None = None
+    notice_text: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -868,7 +869,7 @@ class NHMisc(commands.Cog):
         publish = True
         for guild in approved_guilds(self.bot):
             failure = await self._support.report_operational_error(
-                guild_id=guild.id, source="NHMisc", action=action, error=error, publish=publish,
+                guild_id=guild.id, source="NHMisc", action=action, error=error, publish=publish, bot_wide=True,
             )
             if failure is not None:
                 publish = False
@@ -994,10 +995,11 @@ class NHMisc(commands.Cog):
         try:
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
-            for state in self._achievement_reconciliations.values():
-                if state.task is not None and state.message is not None:
-                    content = state.message.content.rsplit("\n", 1)[0] + discord_text('nhmisc.retry_cancelled')
-                    await self._publish_achievement_reconciliation(state.message.guild, state, content)
+            for guild_id, state in tuple(self._achievement_reconciliations.items()):
+                guild = self.bot.get_guild(guild_id)
+                if guild is not None and state.task is not None and state.message is not None:
+                    content = state.notice_text.rsplit("\n", 1)[0] + discord_text('nhmisc.retry_cancelled')
+                    await self._publish_achievement_reconciliation(guild, state, content)
             self._achievement_reconciliations.clear()
             await analytics_shutdown
             if bot_proxy_shutdown is not None:
@@ -1193,7 +1195,7 @@ class NHMisc(commands.Cog):
     async def _reconcile_achievement_roles_for_guild(
         self, guild: discord.Guild, *, retry: bool = False,
     ) -> None:
-        if self._achievement_reconciliation_closing:
+        if self._achievement_reconciliation_closing or self.bot.get_guild(guild.id) is not guild:
             return
         task = asyncio.current_task()
         self._achievement_reconciliation_runs.add(task)
@@ -1202,32 +1204,38 @@ class NHMisc(commands.Cog):
         finally:
             self._achievement_reconciliation_runs.discard(task)
 
-    async def _run_achievement_reconciliation(self, guild, *, retry: bool) -> None:
-        state = self._achievement_reconciliations.setdefault(guild.id, _AchievementReconciliation())
-        async with state.lock:
-            aborted = False
-            capability_wait = False
-            try:
-                corrected, skips = await self._reconcile_achievement_roles_once(guild)
-            except (GatewayCapabilityUnavailable, AnalyticsUnavailableError):
-                corrected = None
-                skips = None
-                aborted = True
-                capability_wait = True
-            except Exception as error:
-                corrected = None
-                skips = None
-                aborted = True
-                log.exception("Achievement role reconciliation failed for guild %s", guild.id)
+    async def _attempt_achievement_reconciliation(
+        self, guild: discord.Guild,
+    ) -> tuple[int | None, tuple[ReconciliationSkip, ...] | None, bool]:
+        """Return corrections, skips and whether to wait for member data."""
+        try:
+            corrected, skips = await self._reconcile_achievement_roles_once(guild)
+        except (GatewayCapabilityUnavailable, AnalyticsUnavailableError):
+            return None, None, True
+        except Exception as error:
+            log.exception("Achievement role reconciliation failed for guild %s", guild.id)
+            if self.bot.get_guild(guild.id) is guild:
                 await self._support.report_operational_error(
                     guild_id=guild.id, source="NHMisc",
                     action="reconcile achievement roles", error=error,
                 )
+            return None, None, False
+        return corrected, skips, False
+
+    async def _run_achievement_reconciliation(self, guild, *, retry: bool) -> None:
+        state = self._achievement_reconciliations.setdefault(guild.id, _AchievementReconciliation())
+        async with state.lock:
+            if self.bot.get_guild(guild.id) is not guild:
+                return
+            corrected, skips, capability_wait = await self._attempt_achievement_reconciliation(guild)
+            if self.bot.get_guild(guild.id) is not guild:
+                return
+            aborted = corrected is None
             unsuccessful = aborted or bool(skips)
             pending = state.task is not None
             if unsuccessful and not retry and not pending:
                 state.retry_at = int(time.time()) + (30 if capability_wait else ACHIEVEMENT_RETRY_SECONDS)
-                state.task = asyncio.create_task(self._retry_achievement_roles(guild, state))
+                state.task = asyncio.create_task(self._retry_achievement_roles(guild.id, state))
             if retry or (pending and not unsuccessful):
                 status_line = discord_text('nhmisc_achievements.retry_failed') if unsuccessful else discord_text('nhmisc_achievements.retry_completed')
             elif unsuccessful:
@@ -1258,11 +1266,18 @@ class NHMisc(commands.Cog):
                     state.task.cancel()
                 state.task = None
                 state.message = None
+                state.notice_text = ""
                 state.retry_at = 0
 
-    async def _retry_achievement_roles(self, guild, state) -> None:
+    async def _retry_achievement_roles(self, guild_id, state) -> None:
         while not self._achievement_reconciliation_closing:
             await asyncio.sleep(max(0, state.retry_at - time.time()))
+            if self._achievement_reconciliations.get(guild_id) is not state:
+                return
+            guild = self.bot.get_guild(guild_id)
+            if guild is None:
+                self._achievement_reconciliations.pop(guild_id)
+                return
             await self._reconcile_achievement_roles_for_guild(guild, retry=True)
             if state.task is not asyncio.current_task():
                 return
@@ -1270,24 +1285,24 @@ class NHMisc(commands.Cog):
     async def _publish_achievement_reconciliation(
         self, guild, state, content, *, ping: bool = False
     ) -> None:
+        if self._achievement_reconciliations.get(guild.id) is not state:
+            return
+        state.notice_text = content
         try:
             if ping or state.message is None:
-                previous = state.message
                 message = await self._send_error_notice(
                     guild,
                     content,
                     ping=ping,
                     failure_action="publish achievement reconciliation retry",
                 )
-                if ping and previous is not None:
-                    await self._quietly_finalize_reconciliation_message(
-                        previous, guild, content
-                    )
+                if ping and state.message is not None:
+                    await self._quietly_finalize_reconciliation_message(guild, state, content)
                 if not ping:
                     state.message = message
                 return
             state.message = await self._edit_reconciliation_notice(
-                state.message, content, Priority.REPLY
+                guild, state, content, Priority.REPLY
             )
         except Exception as error:
             await self._support.report_operational_error(
@@ -1295,21 +1310,28 @@ class NHMisc(commands.Cog):
                 action="update achievement reconciliation log", error=error,
             )
 
-    async def _edit_reconciliation_notice(self, message, content, priority):
+    async def _edit_reconciliation_notice(self, guild, state, content, priority):
+        message = state.message
+
         async def publish(edit):
             current = await self._support.private_error_channel()
-            if current is None or current.id != message.channel.id:
+            if (
+                current is None
+                or current.id != message.channel.id
+                or self.bot.get_guild(guild.id) is not guild
+                or self._achievement_reconciliations.get(guild.id) is not state
+            ):
                 return None
-            return await edit(content=content, allowed_mentions=discord.AllowedMentions.none())
+            return await edit(content=server_notice(guild, content), allowed_mentions=discord.AllowedMentions.none())
 
         return await for_bot(self.bot).run_scoped(
             priority, ("edit-message", message.channel.id), publish, message.edit
         )
 
-    async def _quietly_finalize_reconciliation_message(self, message, guild, content) -> None:
+    async def _quietly_finalize_reconciliation_message(self, guild, state, content) -> None:
         """Leave the earlier retry notice in its final state without a ping."""
         try:
-            await self._edit_reconciliation_notice(message, content, Priority.BACKGROUND)
+            await self._edit_reconciliation_notice(guild, state, content, Priority.BACKGROUND)
         except Exception:
             log.exception(
                 "Could not update the earlier achievement reconciliation notice for guild %s",
@@ -7605,6 +7627,9 @@ class NHMisc(commands.Cog):
     @commands.Cog.listener("on_guild_remove")
     async def on_role_analytics_guild_remove(self, guild: discord.Guild) -> None:
         self._role_analytics.invalidate_verified_member_cache(guild.id)
+        state = self._achievement_reconciliations.pop(guild.id, None)
+        if state is not None and state.task is not None:
+            state.task.cancel()
 
     @commands.Cog.listener("on_ready")
     async def on_role_analytics_ready(self) -> None:
