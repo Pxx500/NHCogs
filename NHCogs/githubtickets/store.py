@@ -357,63 +357,7 @@ def _minimize_persisted_data_v2(connection: sqlite3.Connection) -> None:
     )
 
 
-def _upgrade_to_github_teams_polling_v3(connection: sqlite3.Connection) -> None:
-    # Clean cutover: drop pre-GitHub-App categories and tickets while preserving profiles.
-    for table in (
-        "ticket_categories",
-        "ticket_exclusions",
-        "ticket_pings",
-        "tickets",
-        "profile_categories",
-        "categories",
-    ):
-        connection.execute(f"DROP TABLE IF EXISTS {table}")
-
-    profile_columns = {
-        str(row["name"])
-        for row in connection.execute("PRAGMA table_info(profiles)").fetchall()
-    }
-    if "github_user_id" not in profile_columns:
-        connection.execute("ALTER TABLE profiles ADD COLUMN github_user_id INTEGER")
-
-    schema = """
-        CREATE INDEX IF NOT EXISTS idx_profiles_guild
-            ON profiles (guild_id, user_id);
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_github_user_id
-            ON profiles (guild_id, github_user_id)
-            WHERE github_user_id IS NOT NULL;
-
-        CREATE TABLE github_teams (
-            guild_id INTEGER NOT NULL,
-            team_id INTEGER NOT NULL,
-            slug TEXT NOT NULL,
-            name TEXT NOT NULL,
-            excluded INTEGER NOT NULL DEFAULT 0 CHECK (excluded IN (0, 1)),
-            updated_at TEXT NOT NULL,
-            PRIMARY KEY (guild_id, team_id)
-        );
-
-        CREATE TABLE github_team_members (
-            guild_id INTEGER NOT NULL,
-            team_id INTEGER NOT NULL,
-            github_user_id INTEGER NOT NULL,
-            github_login TEXT NOT NULL,
-            PRIMARY KEY (guild_id, team_id, github_user_id),
-            FOREIGN KEY (guild_id, team_id)
-                REFERENCES github_teams (guild_id, team_id) ON DELETE CASCADE
-        );
-
-        CREATE TABLE github_excluded_teams (
-            guild_id INTEGER NOT NULL,
-            team_id INTEGER NOT NULL,
-            PRIMARY KEY (guild_id, team_id)
-        );
-
-        CREATE TABLE github_team_sync_state (
-            guild_id INTEGER PRIMARY KEY,
-            last_synced_at TEXT NOT NULL
-        );
-
+_TICKETS_SCHEMA = """
         CREATE TABLE tickets (
             ticket_id INTEGER PRIMARY KEY AUTOINCREMENT,
             public_token TEXT NOT NULL UNIQUE,
@@ -442,7 +386,7 @@ def _upgrade_to_github_teams_polling_v3(connection: sqlite3.Connection) -> None:
             ),
             direct_target_id INTEGER,
             current_target_id INTEGER,
-            assignee_id INTEGER,
+            {reviewer_columns}
             ping_count INTEGER NOT NULL DEFAULT 0 CHECK (ping_count >= 0),
             protection_until TEXT,
             next_action TEXT CHECK (
@@ -482,6 +426,82 @@ def _upgrade_to_github_teams_polling_v3(connection: sqlite3.Connection) -> None:
                     AND pending_response_deadline IS NOT NULL)
             )
         );
+"""
+
+_TICKET_INDEXES = """
+        CREATE UNIQUE INDEX idx_tickets_active_pr
+            ON tickets (guild_id, repository_id, pr_number)
+            WHERE state IN ('creating', 'open', 'claimed')
+              AND repository_id > 0 AND pr_number > 0;
+        CREATE INDEX idx_ticket_deadlines ON tickets (next_action_at, ticket_id)
+            WHERE next_action_at IS NOT NULL;
+        CREATE INDEX idx_ticket_message ON tickets (message_id)
+            WHERE message_id IS NOT NULL;
+        CREATE INDEX idx_ticket_thread ON tickets (thread_id)
+            WHERE thread_id IS NOT NULL;
+"""
+
+
+def _upgrade_to_github_teams_polling_v3(connection: sqlite3.Connection) -> None:
+    # Clean cutover: drop pre-GitHub-App categories and tickets while preserving profiles.
+    for table in (
+        "ticket_categories",
+        "ticket_exclusions",
+        "ticket_pings",
+        "tickets",
+        "profile_categories",
+        "categories",
+    ):
+        connection.execute(f"DROP TABLE IF EXISTS {table}")
+
+    profile_columns = {
+        str(row["name"])
+        for row in connection.execute("PRAGMA table_info(profiles)").fetchall()
+    }
+    if "github_user_id" not in profile_columns:
+        connection.execute("ALTER TABLE profiles ADD COLUMN github_user_id INTEGER")
+
+    tickets_schema = _TICKETS_SCHEMA.format(reviewer_columns="assignee_id INTEGER,")
+    ticket_indexes = _TICKET_INDEXES
+    schema = f"""
+        CREATE INDEX IF NOT EXISTS idx_profiles_guild
+            ON profiles (guild_id, user_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_github_user_id
+            ON profiles (guild_id, github_user_id)
+            WHERE github_user_id IS NOT NULL;
+
+        CREATE TABLE github_teams (
+            guild_id INTEGER NOT NULL,
+            team_id INTEGER NOT NULL,
+            slug TEXT NOT NULL,
+            name TEXT NOT NULL,
+            excluded INTEGER NOT NULL DEFAULT 0 CHECK (excluded IN (0, 1)),
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (guild_id, team_id)
+        );
+
+        CREATE TABLE github_team_members (
+            guild_id INTEGER NOT NULL,
+            team_id INTEGER NOT NULL,
+            github_user_id INTEGER NOT NULL,
+            github_login TEXT NOT NULL,
+            PRIMARY KEY (guild_id, team_id, github_user_id),
+            FOREIGN KEY (guild_id, team_id)
+                REFERENCES github_teams (guild_id, team_id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE github_excluded_teams (
+            guild_id INTEGER NOT NULL,
+            team_id INTEGER NOT NULL,
+            PRIMARY KEY (guild_id, team_id)
+        );
+
+        CREATE TABLE github_team_sync_state (
+            guild_id INTEGER PRIMARY KEY,
+            last_synced_at TEXT NOT NULL
+        );
+
+{tickets_schema}
 
         CREATE TABLE ticket_teams (
             ticket_id INTEGER NOT NULL,
@@ -576,16 +596,7 @@ def _upgrade_to_github_teams_polling_v3(connection: sqlite3.Connection) -> None:
             ON github_team_members (guild_id, github_user_id);
         CREATE INDEX idx_github_team_members_login
             ON github_team_members (guild_id, github_login COLLATE NOCASE);
-        CREATE UNIQUE INDEX idx_tickets_active_pr
-            ON tickets (guild_id, repository_id, pr_number)
-            WHERE state IN ('creating', 'open', 'claimed')
-              AND repository_id > 0 AND pr_number > 0;
-        CREATE INDEX idx_ticket_deadlines ON tickets (next_action_at, ticket_id)
-            WHERE next_action_at IS NOT NULL;
-        CREATE INDEX idx_ticket_message ON tickets (message_id)
-            WHERE message_id IS NOT NULL;
-        CREATE INDEX idx_ticket_thread ON tickets (thread_id)
-            WHERE thread_id IS NOT NULL;
+{ticket_indexes}
         CREATE INDEX idx_ticket_assignee ON tickets (guild_id, assignee_id)
             WHERE assignee_id IS NOT NULL;
         CREATE INDEX idx_ticket_pings_target
@@ -739,7 +750,46 @@ def _add_ticket_conflicts_v9(connection: sqlite3.Connection) -> None:
     connection.execute("UPDATE github_pr_sync SET pr_etag = NULL")
 
 
+def _rebuild_tickets_v10(connection: sqlite3.Connection) -> None:
+    # DROP TABLE cascades with foreign keys enabled. Keep the child tables (and
+    # their indexes) intact, staging their rows within the migration transaction.
+    children = ("ticket_teams", "ticket_exclusions", "ticket_pings")
+    for table in children:
+        connection.execute(f"CREATE TEMP TABLE {table}_v9 AS SELECT * FROM {table}")
+        connection.execute(f"DELETE FROM {table}")
+    sequence = connection.execute("SELECT seq FROM sqlite_sequence WHERE name = 'tickets'").fetchone()
+    connection.execute("CREATE TEMP TABLE tickets_v9 AS SELECT * FROM tickets")
+    connection.execute("DROP TABLE tickets")
+    connection.execute(_TICKETS_SCHEMA.format(reviewer_columns="""
+        github_direct_target_id INTEGER,
+        review_status_at TEXT,
+        has_conflicts INTEGER NOT NULL DEFAULT 0 CHECK (has_conflicts IN (0, 1)),
+        conflict_merge_at TEXT,
+    """))
+    columns = """
+        ticket_id, public_token, guild_id, channel_id, message_id, thread_id, author_id,
+        pr_title, pr_url, team_display, repository_id, pr_number, repository_full_name,
+        github_pr_id, github_author_id, github_author_login, pending_github_sync,
+        routing_mode, state, direct_target_id, current_target_id, ping_count,
+        protection_until, next_action, next_action_at, pending_target_id,
+        pending_presence_tier, pending_ping_automatic, pending_ping_reserved_at,
+        pending_response_deadline, created_at, updated_at, projection_sync_at,
+        transition_version, github_direct_target_id, review_status_at,
+        has_conflicts, conflict_merge_at
+    """
+    connection.execute(f"INSERT INTO tickets ({columns}) SELECT {columns} FROM tickets_v9")
+    if sequence is not None:
+        connection.execute("UPDATE sqlite_sequence SET seq = ? WHERE name = 'tickets'", (sequence[0],))
+    for statement in _TICKET_INDEXES.split(";"):
+        if statement.strip():
+            connection.execute(statement)
+    for table in children:
+        connection.execute(f"INSERT INTO {table} SELECT * FROM {table}_v9")
+        connection.execute(f"DROP TABLE {table}_v9")
+
+
 def _add_multiple_reviewers_v10(connection: sqlite3.Connection) -> None:
+    _rebuild_tickets_v10(connection)
     connection.execute(
         """
         CREATE TABLE ticket_reviewers (
@@ -776,15 +826,10 @@ def _add_multiple_reviewers_v10(connection: sqlite3.Connection) -> None:
         INSERT INTO ticket_reviewers
         SELECT ticket_id, assignee_id, updated_at, review_status, review_status_at,
                review_event_id, commits_pushed_at, review_history_read, rereview_ping_pending, NULL
-        FROM tickets WHERE assignee_id IS NOT NULL
+        FROM tickets_v9 WHERE assignee_id IS NOT NULL
         """
     )
-    connection.execute("DROP INDEX idx_ticket_assignee")
-    for column in (
-        "assignee_id", "review_status", "review_event_id", "commits_pushed_at",
-        "review_history_read", "rereview_ping_pending",
-    ):
-        connection.execute(f"ALTER TABLE tickets DROP COLUMN {column}")
+    connection.execute("DROP TABLE tickets_v9")
     connection.execute(
         """
         UPDATE tickets SET projection_sync_at = COALESCE(projection_sync_at, updated_at),
@@ -817,7 +862,20 @@ def _add_multiple_reviewers_v10(connection: sqlite3.Connection) -> None:
         )
         """
     )
-    connection.execute("INSERT INTO github_outbox SELECT * FROM github_outbox_v9")
+    columns = """
+        outbox_id, guild_id, repository_id, pr_number, repository_full_name, operation,
+        payload, actor_user_id, status, attempts, next_attempt_at, created_at, updated_at
+    """
+    connection.execute(f"INSERT INTO github_outbox ({columns}) SELECT {columns} FROM github_outbox_v9")
+    connection.execute(
+        """
+        UPDATE sqlite_sequence SET seq = (
+            SELECT seq FROM sqlite_sequence WHERE name = 'github_outbox_v9'
+        ) WHERE name = 'github_outbox' AND EXISTS (
+            SELECT 1 FROM sqlite_sequence WHERE name = 'github_outbox_v9'
+        )
+        """
+    )
     connection.execute("DROP TABLE github_outbox_v9")
     connection.execute(
         "CREATE INDEX idx_github_outbox_due ON github_outbox (status, next_attempt_at, outbox_id)"

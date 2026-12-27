@@ -81,6 +81,74 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
         ):
             await self.store.initialize()
 
+    def _populated_v9(self):
+        stamp = self.now.isoformat()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys = ON")
+            store_module.apply_migrations(db, store_module.MIGRATIONS[:9], label="test")
+            db.execute(
+                """
+                INSERT INTO tickets (public_token, guild_id, channel_id, pr_title, pr_url,
+                    team_display, routing_mode, state, created_at, updated_at, assignee_id)
+                VALUES ('claimed', 10, 20, '', '', '', 'automatic', 'claimed', ?, ?, 101)
+                """,
+                (stamp, stamp),
+            )
+            db.execute("INSERT INTO ticket_teams VALUES (1, 10, 32)")
+            db.execute("INSERT INTO ticket_exclusions VALUES (1, 33, 'declined', ?)", (stamp,))
+            db.execute("INSERT INTO ticket_pings VALUES (1, 1, 34, NULL, 1, ?, ?)", (stamp, stamp))
+            db.execute("UPDATE sqlite_sequence SET seq = 100 WHERE name = 'tickets'")
+
+    def test_v10_rebuild_preserves_children_indexes_constraints_and_sequence(self):
+        self._populated_v9()
+        with closing(sqlite3.connect(self.path)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys = ON")
+            trace = []
+            db.set_trace_callback(trace.append)
+            store_module.apply_migrations(db, store_module.MIGRATIONS, label="test")
+            self.assertNotIn("DROP COLUMN", " ".join(trace).upper())
+            self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
+            self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT seq FROM sqlite_sequence WHERE name='tickets'").fetchone()[0], 100)
+            indexes = {r[1] for r in db.execute("PRAGMA index_list(tickets)")}
+            self.assertTrue({
+                "idx_tickets_active_pr", "idx_ticket_deadlines", "idx_ticket_message", "idx_ticket_thread"
+            } <= indexes)
+            for column, value in (("ping_count", -1), ("state", "bad"), ("pending_target_id", 5),
+                                  ("next_action", "direct_ping"), ("has_conflicts", 2)):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute(f"UPDATE tickets SET {column} = ?", (value,))
+            children = ("ticket_teams", "ticket_exclusions", "ticket_pings", "ticket_reviewers")
+            for table in children:
+                self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 1)
+            db.execute("DELETE FROM tickets")
+            for table in children:
+                self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0)
+
+    async def test_v10_failure_rolls_back_parent_children_and_version(self):
+        self._populated_v9()
+        with closing(sqlite3.connect(self.path)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys = ON")
+            def deny_outbox(action, name, *_):
+                if action == sqlite3.SQLITE_DROP_TABLE and name == "github_outbox_v9":
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+            db.set_authorizer(deny_outbox)
+            with self.assertRaisesRegex(RuntimeError, "migration 9 failed"):
+                store_module.apply_migrations(db, store_module.MIGRATIONS, label="test")
+            db.set_authorizer(None)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
+            self.assertEqual(db.execute("SELECT assignee_id FROM tickets").fetchone()[0], 101)
+            self.assertEqual(db.execute("SELECT team_id FROM ticket_teams").fetchone()[0], 32)
+            self.assertEqual(db.execute("SELECT user_id FROM ticket_exclusions").fetchone()[0], 33)
+            self.assertEqual(db.execute("SELECT target_user_id FROM ticket_pings").fetchone()[0], 34)
+            self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
+        await self.store.initialize()
+        self.assertIsNotNone((await self.store.get_ticket(1)).reviewer(101))
+
     async def test_v9_reviewers_migration_preserves_progress_outbox_and_cursor(self):
         stamp = self.now.isoformat()
         later = (self.now + timedelta(minutes=5)).isoformat()
