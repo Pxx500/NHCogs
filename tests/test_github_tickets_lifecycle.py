@@ -179,12 +179,21 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             support = mock.Mock()
             support.config.githubtickets_guild_id = mock.AsyncMock(return_value=None)
             cog = modules.githubtickets.GitHubTickets(bot, support)
-            await cog.config.guild_from_id(10).set_raw("ticket_channel_id", value=20)
+            settings = cog.config.guild_from_id(10)
+            await settings.set_raw("ticket_channel_id", value=20)
+            await settings.set_raw("participant_role_ids", value=[99, 100])
+            await settings.set_raw("invite_ping_target_type", value="role")
+            await settings.set_raw("invite_ping_target_id", value=99)
             await cog.cog_load()
             try:
                 self.assertIsNone(bot.tree.get_command("newticket", type="chat_input"))
                 self.assertIsNone(cog._startup_task)
-                self.assertEqual(await cog.config.guild_from_id(10).ticket_channel_id(), 20)
+                await cog.on_guild_role_delete(SimpleNamespace(guild=SimpleNamespace(id=10), id=99))
+                self.assertEqual(await settings.ticket_channel_id(), 20)
+                self.assertEqual(await settings.participant_role_ids(), [100])
+                self.assertIsNone(await settings.invite_ping_target_type())
+                self.assertIsNone(await settings.invite_ping_target_id())
+                self.assertNotIn(10, cog._participant_roles)
                 self.assertFalse(await cog.cog_check(SimpleNamespace(
                     guild=SimpleNamespace(id=10), author=object(),
                     channel=SimpleNamespace(permissions_for=lambda _: SimpleNamespace(manage_messages=True)),
@@ -380,9 +389,10 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                         channel=SimpleNamespace(permissions_for=lambda _: SimpleNamespace(manage_messages=True)),
                     )
                     self.assertEqual(await cog.cog_check(ctx), allowed)
-                with mock.patch.object(cog, "_handle_guild_role_delete") as delete:
-                    await cog.on_guild_role_delete(SimpleNamespace(guild=SimpleNamespace(id=11), id=100))
-                    delete.assert_not_called()
+                dormant = cog.config.guild_from_id(11)
+                await dormant.set_raw("participant_role_ids", value=[100, 101])
+                await cog.on_guild_role_delete(SimpleNamespace(guild=SimpleNamespace(id=11), id=100))
+                self.assertEqual(cog._participant_roles, {10: frozenset()})
             finally:
                 await cog.cog_unload()
             support.config.githubtickets_guild_id = mock.AsyncMock(return_value=11)
@@ -390,6 +400,7 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await switched.cog_load()
             try:
                 self.assertEqual([item.guild_id for item in await switched.store.list_due_outbox(now)], [11])
+                self.assertEqual(switched._participant_roles, {11: frozenset({101})})
             finally:
                 await switched.cog_unload()
 

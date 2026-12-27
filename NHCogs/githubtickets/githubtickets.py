@@ -1702,8 +1702,6 @@ class GitHubTickets(commands.Cog):
 
     @commands.Cog.listener()
     async def on_guild_role_delete(self, role: discord.Role) -> None:
-        if not self._serves(role.guild.id):
-            return
         await self._run_listener(
             lambda: self._handle_guild_role_delete(role),
             "guild role deletion",
@@ -1717,7 +1715,8 @@ class GitHubTickets(commands.Cog):
         if role.id in role_ids:
             role_ids.remove(role.id)
             await guild_config.set_raw("participant_role_ids", value=role_ids)
-            self._participant_roles[guild_id] = frozenset(role_ids)
+            if self._serves(guild_id):
+                self._participant_roles[guild_id] = frozenset(role_ids)
         ping_id = await guild_config.get_raw("invite_ping_target_id", default=None)
         ping_type = await guild_config.get_raw("invite_ping_target_type", default=None)
         if ping_id == role.id and ping_type == "role":
