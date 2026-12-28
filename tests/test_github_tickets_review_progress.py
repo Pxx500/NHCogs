@@ -285,10 +285,174 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(("remove_assignee", "Other"), self.client.calls)
         self.assertNotIn(("remove_review_request", "Other"), self.client.calls)
 
-    def _second_event(self, kind, minute, event_id, state=None, *, bot=False):
+    async def _set_second(self, *, assigned, requested):
+        gh = self.mods.github_app
+        second = gh.GitHubUser(802, "DevB")
+        self.client.bump_pr(
+            assignees=(gh.GitHubUser(801, "DevA"), *((second,) if assigned else ())),
+            requested_reviewers=(second,) if requested else (),
+        )
+
+    async def test_github_assignment_and_later_requests_each_ping(self):
+        self._second_event("assigned", 3, "assign", by_other=True)
+        await self._set_second(assigned=True, requested=False)
+        self.fail_pings = True
+        with self.assertLogs(self.mods.github_sync.log, level="ERROR"):
+            await self.poll(3)
+        self.fail_pings = False
+        await self.poll(4)
+        await self.poll(5)
+        self.assertEqual(self.pings, [(102, "<@102> was assigned to this pull request")])
+
+        self._second_event("review_requested", 6, "request")
+        await self._set_second(assigned=True, requested=True)
+        await self.poll(6)
+        await self.poll(7)
+        self.assertEqual(self.pings[1:], [(102, "<@102> was directly requested for review")])
+
+        # The removal and the new request arrive together
+        self._second_event("unassigned", 8, "unassign")
+        self._second_event("review_request_removed", 8, "withdraw")
+        await self._set_second(assigned=False, requested=False)
+        await self.poll(8)
+        self._second_event("review_requested", 9, "again")
+        await self._set_second(assigned=False, requested=True)
+        await self.poll(10)
+        await self.poll(11)
+        self.assertEqual([uid for uid, _ in self.pings], [102] * 3)
+        self.assertIn("Your review was requested again", self.pings[-1][1])
+        self.assertEqual(self.unpinged, [])
+        self.assertIsNotNone((await self.store.get_ticket(self.ticket_id)).request(102))
+
+    async def test_removal_and_new_request_in_one_poll_ping(self):
+        self._second_event("assigned", 3, "assign", by_other=True)
+        await self._set_second(assigned=True, requested=False)
+        await self.poll(3)
+        self._second_event("unassigned", 4, "unassign")
+        self._second_event("review_requested", 5, "request")
+        await self._set_second(assigned=False, requested=True)
+        await self.poll(6)
+        self.assertEqual([uid for uid, _ in self.pings], [102, 102])
+        self.assertEqual(self.unpinged, [])
+        self.assertIsNotNone((await self.store.get_ticket(self.ticket_id)).request(102))
+
+    async def test_assignment_with_request_pings_once_and_own_or_reviewed_assignment_is_silent(self):
+        for name, by_other, requested, reviewed, count in (
+            ("request", True, True, False, 1),
+            ("self", False, False, False, 0),
+            ("reviewed", True, False, True, 0),
+        ):
+            with self.subTest(name):
+                self.pings.clear()
+                self._second_event("assigned", 3, f"{name}-assign", by_other=by_other)
+                if requested:
+                    self._second_event("review_requested", 3, f"{name}-request")
+                if reviewed:
+                    self._second_event("reviewed", 4, f"{name}-review", "approved")
+                await self._set_second(assigned=True, requested=requested)
+                await self.poll(5)
+                await self.poll(6)
+                self.assertEqual(len(self.pings), count)
+                self.assertIsNotNone((await self.store.get_ticket(self.ticket_id)).reviewer(102))
+                self._second_event("unassigned", 7, f"{name}-unassign")
+                await self._set_second(assigned=False, requested=False)
+                await self.poll(7)
+
+    async def test_known_request_renewed_in_one_poll_pings(self):
+        self._second_event("assigned", 3, "assign", by_other=True)
+        self._second_event("review_requested", 3, "request")
+        await self._set_second(assigned=True, requested=True)
+        await self.poll(3)
+        self._second_event("unassigned", 4, "unassign")
+        self._second_event("review_request_removed", 4, "withdraw")
+        self._second_event("review_requested", 5, "again")
+        await self._set_second(assigned=False, requested=True)
+        self.fail_pings = True
+        with self.assertLogs(self.mods.github_sync.log, level="ERROR"):
+            await self.poll(6)
+        self.fail_pings = False
+        await self.poll(7)
+        await self.poll(8)
+        self.assertEqual([uid for uid, _ in self.pings], [102, 102])
+
+    async def test_second_removal_is_not_undone_by_a_request_from_between(self):
+        for minute, kind, assigned, requested in (
+            (3, "assigned", True, False), (4, "unassigned", False, False),
+            (5, "assigned", True, False), (6, "review_requested", True, True),
+            (8, "unassigned", False, True),
+        ):
+            self._second_event(kind, minute, f"{kind}{minute}", by_other=kind == "assigned")
+            await self._set_second(assigned=assigned, requested=requested)
+            await self.poll(minute)
+        self.assertEqual(len(self.pings), 3)
+        self.assertIsNone((await self.store.get_ticket(self.ticket_id)).request(102))
+
+    async def test_assignment_and_request_during_pending_write_ping_once(self):
+        await self.store.enqueue_outbox(
+            guild_id=1, repository_id=77, pr_number=99,
+            repository_full_name=self.client.snapshot.repository_full_name,
+            operation=self.mods.models.GitHubOutboxOperation.REMOVE_ASSIGNEE,
+            payload="DevD", now=self.clock[0],
+        )
+        self._second_event("assigned", 3, "assign", by_other=True)
+        self._second_event("review_requested", 3, "request")
+        await self._set_second(assigned=True, requested=True)
+        await self.poll(3)
+        self.assertEqual(self.pings, [])
+        await self.sync.drain_outbox_once()
+        await self.poll(4)
+        await self.poll(5)
+        self.assertEqual(self.pings, [(102, "<@102> was directly requested for review")])
+
+    async def test_request_after_self_assignment_in_one_poll_pings(self):
+        self._second_event("assigned", 3, "old", by_other=True)
+        self._second_event("unassigned", 3, "removed")
+        self._second_event("assigned", 3, "self")
+        await self._set_second(assigned=True, requested=False)
+        await self.poll(3)
+        self.assertEqual(self.pings, [])
+        self._second_event("unassigned", 4, "left")
+        await self._set_second(assigned=False, requested=False)
+        await self.poll(4)
+        self._second_event("assigned", 5, "self-again")
+        self._second_event("review_requested", 6, "request")
+        await self._set_second(assigned=True, requested=True)
+        await self.poll(8)
+        self.assertEqual(self.pings, [(102, "<@102> was directly requested for review")])
+
+    async def test_review_before_first_progress_read_answers_the_assignment(self):
+        gh = self.mods.github_app
+        self._second_event("assigned", 3, "assign", by_other=True)
+        await self.coordinator.claim_from_github(
+            self.ticket_id, user_id=102, github_user=gh.GitHubUser(802, "DevB"), ping=True
+        )
+        self._second_event("reviewed", 4, "review", "approved")
+        await self._set_second(assigned=True, requested=False)
+        await self.poll(5)
+        self.assertEqual(self.pings, [])
+
+    async def test_request_from_before_discord_unassign_does_not_undo_it(self):
+        actor = await self.join_second()
+        self.clock[0] = at(5)
+        self.assertTrue((await self.coordinator.unassign(self.ticket_id, actor)).success)
+        await self.sync.drain_outbox_once()
+        self._second_event("review_requested", 4, "old")
+        await self._set_second(assigned=False, requested=True)
+        await self.poll(6)
+        self.assertEqual(self.pings, [])
+        self.assertIsNone((await self.store.get_ticket(self.ticket_id)).request(102))
+        await self._set_second(assigned=False, requested=False)
+        await self.poll(7)
+        self._second_event("review_requested", 8, "new")
+        await self._set_second(assigned=False, requested=True)
+        await self.poll(8)
+        self.assertEqual([uid for uid, _ in self.pings], [102])
+
+    def _second_event(self, kind, minute, event_id, state=None, *, bot=False, by_other=False):
         gh = self.mods.github_app
         self.client.timeline.append(gh.TimelineEvent(
-            kind, gh.GitHubUser(802, "DevB"), at(minute), event_id, state, requested_by_bot=bot
+            kind, gh.GitHubUser(802, "DevB"), at(minute), event_id, state, requested_by_bot=bot,
+            assigned_by_other=by_other,
         ))
 
     async def test_timeline_retry_does_not_backdate_a_later_request(self):

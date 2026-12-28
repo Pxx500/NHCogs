@@ -1562,6 +1562,7 @@ class GitHubTicketsStore(SQLiteStore):
         request_review: bool = False,
         respect_exclusions: bool = False,
         github_user: GitHubUser | None = None,
+        ping: bool = False,
     ) -> bool:
         async with self._lock:
             return await asyncio.to_thread(
@@ -1574,6 +1575,7 @@ class GitHubTicketsStore(SQLiteStore):
                 request_review=request_review,
                 respect_exclusions=respect_exclusions,
                 github_user=github_user,
+                ping=ping,
             )
 
     async def decline(
@@ -1605,6 +1607,7 @@ class GitHubTicketsStore(SQLiteStore):
         next_action_at: datetime | None,
         updated_at: datetime,
         queue_github_unassign: bool = False,
+        excluded_at: datetime | None = None,
     ) -> int | None:
         async with self._lock:
             return await asyncio.to_thread(
@@ -1613,6 +1616,16 @@ class GitHubTicketsStore(SQLiteStore):
                 user_id,
                 (protection_until, next_action, next_action_at, updated_at),
                 queue_github_unassign,
+                excluded_at,
+            )
+
+    async def lift_unassignment(
+        self, ticket_id: int, user_id: int, requested_at: datetime
+    ) -> bool:
+        """Let a review request override an Unassign that happened before it."""
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._lift_unassignment_sync, ticket_id, user_id, requested_at
             )
 
     async def list_exclusions(self, ticket_id: int) -> tuple[TicketExclusion, ...]:
@@ -4122,6 +4135,7 @@ class GitHubTicketsStore(SQLiteStore):
         request_review: bool = False,
         respect_exclusions: bool = False,
         github_user: GitHubUser | None = None,
+        ping: bool = False,
     ) -> bool:
         with self._db.connection() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -4151,10 +4165,11 @@ class GitHubTicketsStore(SQLiteStore):
             added = connection.execute(
                 """
                 INSERT INTO ticket_reviewers (
-                    ticket_id, user_id, assigned_at, review_status_at, github_id, github_login
-                ) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (ticket_id, user_id) DO NOTHING
+                    ticket_id, user_id, assigned_at, review_status_at, rereview_ping_pending,
+                    github_id, github_login
+                ) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (ticket_id, user_id) DO NOTHING
                 """,
-                (ticket_id, assignee_id, now, now,
+                (ticket_id, assignee_id, now, now, int(ping),
                  github_user.user_id if github_user else profile["github_user_id"] if profile else None,
                  profile["github_username"] if profile else None),
             )
@@ -4293,6 +4308,7 @@ class GitHubTicketsStore(SQLiteStore):
         user_id: int,
         schedule: tuple[datetime, NextAction | None, datetime | None, datetime],
         queue_github_unassign: bool = False,
+        excluded_at: datetime | None = None,
     ) -> int | None:
         protection_until, next_action, next_action_at, updated_at = schedule
         with self._db.connection() as connection, connection:
@@ -4325,9 +4341,9 @@ class GitHubTicketsStore(SQLiteStore):
                 VALUES (?, ?, 'unassigned', ?)
                 ON CONFLICT (ticket_id, user_id) DO UPDATE
                 SET reason = excluded.reason, created_at = excluded.created_at
-                WHERE ticket_exclusions.reason = 'timed_out'
+                WHERE ticket_exclusions.reason IN ('timed_out', 'unassigned')
                 """,
-                (ticket_id, user_id, now),
+                (ticket_id, user_id, _serialize_datetime(excluded_at or updated_at)),
             )
             if assigned:
                 # Both writes belong to this assignment, even after a profile change.
@@ -4400,6 +4416,27 @@ class GitHubTicketsStore(SQLiteStore):
             (guild_id, repository_id, pr_number, repo_full_name),
             (operation, payload, now, user_id),
         )
+
+    def _lift_unassignment_sync(
+        self, ticket_id: int, user_id: int, requested_at: datetime
+    ) -> bool:
+        with self._db.connection() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT created_at FROM ticket_exclusions
+                WHERE ticket_id = ? AND user_id = ? AND reason = 'unassigned'
+                """,
+                (ticket_id, user_id),
+            ).fetchone()
+            # GitHub reports whole seconds
+            if row is None or _deserialize_datetime(row[0]).replace(microsecond=0) > requested_at:
+                return False
+            connection.execute(
+                "DELETE FROM ticket_exclusions WHERE ticket_id = ? AND user_id = ?",
+                (ticket_id, user_id),
+            )
+            return True
 
     def _list_exclusions_sync(self, ticket_id: int) -> tuple[TicketExclusion, ...]:
         with self._db.connection() as connection:

@@ -1,6 +1,7 @@
 {
   "activity.more": "{message}\n*and {count} more*",
   "activity.pr_approved": "{target_mention} {reviewer} approved [this pull request](<{url}>)",
+  "activity.pr_assigned": "{target_mention} was assigned to this pull request",
   "activity.pr_changes_requested": "{target_mention} {reviewer} requested changes on [this pull request](<{url}>)",
   "activity.pr_commits_pushed": "{target_mention} New commits were pushed to [this pull request](<{url}>)",
   "activity.pr_conflicts_resolved": "{target_mention} Merge conflicts were resolved on [this pull request](<{url}>)",
@@ -8,6 +9,7 @@
   "activity.pr_rereview_requested": "{target_mention} Your review was requested again on [this pull request](<{url}>)",
   "activity.pr_review_commented": "{target_mention} {reviewer} left review comments on [this pull request](<{url}>)",
   "activity_without_ping.pr_approved": "{reviewer} approved [this pull request](<{url}>) by {recipient}",
+  "activity_without_ping.pr_assigned": "{recipient} was assigned to this pull request",
   "activity_without_ping.pr_changes_requested": "{reviewer} requested changes on [this pull request](<{url}>) by {recipient}",
   "activity_without_ping.pr_commits_pushed": "New commits were pushed to [this pull request](<{url}>) reviewed by {recipient}",
   "activity_without_ping.pr_conflicts_resolved": "Merge conflicts were resolved on [this pull request](<{url}>) reviewed by {recipient}",
