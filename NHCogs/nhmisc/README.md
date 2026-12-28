@@ -19,7 +19,7 @@ drafts expire after 10 minutes of inactivity. Using `[p]privacy` leaves your dra
 ## Message reminders
 
 Reply to a server message with `[p]remindme <duration>`, for example `[p]remindme 3d`.
-Anyone can set up to 20 pending reminders. Use seconds, minutes, hours, days or weeks
+You can add a reminder if you have fewer than 3 pending. Use seconds, minutes, hours, days or weeks
 from one second to 365 days. You can combine units, for example `1h30m`.
 
 NHBot confirms the time, then replies to the original message in the same channel or

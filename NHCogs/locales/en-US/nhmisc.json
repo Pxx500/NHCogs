@@ -25,7 +25,7 @@
   "reminder_permissions": "I need permission to send replies and read message history here",
   "reminder_invalid": "Choose a duration between 1 second and {days} days, e.g. `30m`, `2h` or `3d`",
   "reminder_scheduled": "I'll ping you here <t:{due}:R>",
-  "reminder_limit": "You already have {limit} pending reminders",
+  "reminder_limit": "You've reached the limit of {limit} pending reminders",
   "reminder_due": "{user} You asked me to remind you about this",
   "menu_expiry": "This menu expires after 10 minutes of inactivity",
   "yes": "Yes",
