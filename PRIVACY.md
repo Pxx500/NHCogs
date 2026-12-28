@@ -1,66 +1,83 @@
 # NHBot privacy policy
 
-Last updated: 27 December 2026
+Last updated: 28 December 2026
 
-NHBot supports moderation and community features in the NewHorizons Discord server. This policy covers its NHCogs features, depending on which are enabled.
+NHBot helps moderate the GregTech New Horizons Discord server and supports community activities and pull request reviews. This policy covers the NHCogs features enabled on the server.
 
-To find this policy again, send NHBot a direct message and choose **Privacy Policy** in the DM Menu. You can also use `!privacy` in the server or in a direct message.
+**To request deletion**, use `!mydata forgetme` and follow the prompts, or email [gregtech.newhorizons@gmail.com](mailto:gregtech.newhorizons@gmail.com). Some records [require manual review](#your-choices-and-data-requests).
 
-**Privacy contact:** [gregtech.newhorizons@gmail.com](mailto:gregtech.newhorizons@gmail.com)
+To find this policy again, send NHBot a direct message and choose **Privacy Policy** in the DM Menu, or use `!privacy` in the server or in a direct message.
 
-## Data we use
+## Data we use and why
 
-Records may include Discord user, server, channel, message, and role IDs, usernames, and timestamps.
+Depending on the feature, records may include Discord user, server, channel, message and role IDs, usernames and timestamps.
 
 | Feature | Data and purpose |
 | --- | --- |
-| Verification and roles | Account details, membership, roles, and verification results to check new members and manage access |
-| Moderation | Relevant messages, attachments, account details, reasons for actions, and moderation history to detect abuse, review evidence, enforce restrictions, and support appeals |
-| Activity and achievements | Message counts, achievement records, and role awards for community statistics and rewards |
-| Custom commands and character messages | Command responses, character names and avatars, published text, edit history, and contributor details to manage shared server content |
-| Review tickets | Developer profiles, optional GitHub usernames, expertise categories, notification preferences, PR details, and reviewer records to coordinate reviews |
-| Diagnostics | Error logs and relevant Discord identifiers to investigate failures and recover interrupted work |
+| Verification and roles | Account age, membership, roles and CAPTCHA results to verify new members, manage access and restore roles when members rejoin |
+| Moderation and reports | Messages, attachments, reports, staff replies and notes, past names, warnings, restrictions and reasons for actions to investigate abuse, enforce rules and review appeals |
+| Community activity | Message and emoji counts, role assignments, achievements and awards to provide statistics and rewards |
+| Custom commands and character messages | Responses, character names and avatars, published text, revisions and contributor details to manage shared content |
+| Review tickets | Linked GitHub account IDs and usernames, review teams, notification preferences, pull request details and assignments to coordinate reviews |
+| Diagnostics | Error logs, request timings and relevant Discord IDs to investigate failures and recover interrupted work |
 
-Image detection compares images with stored scam and false-positive examples. It does not train language models or neural networks on Discord content.
+## Message content and moderation
+
+NHBot checks server messages and attachments for scams and repeated spam, even when nobody mentions the bot or reports the message. Members cannot opt out of server moderation. When NHBot flags a message, it can save evidence, including attachment copies, for moderators to review in Discord.
+
+NHBot compares image hashes with examples that moderators have marked as scams or false positives. NHCogs does not use Discord messages or attachments to train AI or machine learning models.
+
+When audit logging is enabled, NHBot can record edited or deleted messages, attachment names, command arguments, moderation reasons and the people involved. **Public logs can include the text of deleted public messages.** NHBot limits edit logs, logged command arguments and staff reasons to private channels.
 
 ## Reviewer availability
 
-Automatic reviewer selection uses the current Discord status of eligible volunteers to choose a reviewer and set a response deadline. Ticket records retain the notification and deadline, but do not save the status itself or a history of online time.
+NHBot uses current Discord status to choose an eligible reviewer and set a response deadline. It only checks status for automatic assignments after checking the developer's linked GitHub account, review team, permissions and notification preferences. The active ticket stores the reviewer's ID, notification time and calculated deadline. NHBot uses status in memory without saving the status itself or a history of time online.
 
-Disable **Allow automatic pings** or clear your developer profile to stop this selection process for you. A notification already being sent may still complete.
+Automatic assignments are enabled by default. To stop NHBot using your status for future assignments, open `/developerprofile`, select **Ping Settings** and turn off **Automatic review assignments**, or choose **Clear Profile**. This does not erase existing ticket history. A notification already being sent may still arrive.
 
 ## Storage and access
 
-Data is stored on the computer or server running the bot. Access to files on that machine is restricted to administrators and authorized staff. Staff use moderation and export tools according to their permissions. Messages and reports posted to Discord are visible to people with access to their channels or threads.
+NHBot stores records outside Discord on the host running the bot. Only administrators and authorized staff have access to files on that host. Staff access moderation tools and exports according to their permissions.
 
-Discord handles data on its platform under its own [privacy policy](https://discord.com/privacy).
+## Data sharing
 
-## Retention
+NHCogs does not sell Discord data or send it to advertisers or data brokers.
 
-When audit logging is enabled, NHModeration temporarily saves pending posts in SQLite. They can contain the message text before and after an edit, deleted text and attachment names, command text, reasons, timestamps, and IDs for the people and channels involved. Confirmation removes the local record. If Discord may have accepted a post, later posts continue while the bot waits for confirmation from its own message in the configured channel. Undelivered records expire 24 hours after intake. The publisher prunes overdue content on startup and during operation. Leaving a server clears its pending posts. A Red user-data deletion request removes pending records identified with that user as subject or actor. Discord controls retention of posts already sent.
+- **Discord.** People with access to a channel or thread can see the messages, reports and files posted there. Developers can look up linked accounts and review teams through the developer dashboard. Discord handles data on its platform under its [privacy policy](https://discord.com/privacy).
+- **GitHub.** NHBot uses the GitHub API to look up accounts, team memberships and pull requests. Ticket actions can update labels, assignees and review requests on GitHub. For example, choosing **Assign** on a ticket adds your linked GitHub account as an assignee and can request your review. People with access to the pull request can see those changes.
 
-- Temporary message IDs and comparison data used to detect repeated spam are kept for up to 14 days. These records do not contain message text or attachments
-- Detailed activity counts are kept for the configured period. Older summaries contain totals without user IDs
-- Moderation and verification history, and image-reference samples, have no automatic expiry
-- Local case attachment files are removed during resolution cleanup. Copies posted to Discord and separately saved image references can remain
-- Local ticket data is removed when a ticket closes. Developer profiles remain until cleared or deleted, and completion logs on Discord can remain
-- Shared commands, published messages, and their versions remain until removed through the relevant feature or reviewed individually
-- Outbound REST diagnostics retain timings, operation and attempt identifiers, handler names, sanitized route labels, and available guild and channel identifiers for up to 14 days. Capacity limits may remove older records sooner. Private guild exports include scoped operations and process-wide coverage markers. The monitor excludes payloads, tokens, full URLs and user identities
-- Temporary console logs are kept for up to 24 hours. Exported logs and other copies are handled separately
-- Channel notices store the approved text and Discord message IDs per channel until cleared or the channel or server is removed. Automatic reactions store channel and emoji settings per server. Reaction alerts retain flagged message IDs to prevent repeat notifications. These settings are deleted when the bot leaves the server
+## How long data stays
+
+| Records | Retention |
+| --- | --- |
+| Spam checks, message cleanup and messages awaiting a scan | Up to 14 days for IDs, timestamps and comparison data. These records exclude message text and attachments |
+| Pending audit posts | Until Discord delivery is confirmed or the record expires after 24 hours. Posts already delivered to Discord are separate copies |
+| Moderation and verification history | No automatic expiry. Staff use these records to enforce restrictions, investigate repeated abuse and review appeals |
+| Case attachments and image references | Local case files are removed during resolution cleanup. Copies in Discord can remain. Separately saved scam and false-positive samples have no automatic expiry and remain until explicitly removed |
+| Previous names | Up to 20 previous usernames and 20 global display names per user, plus up to 20 nicknames per user on each server |
+| Activity and emoji statistics | Detailed message counts follow the server's configured period. Older summaries omit user IDs. Daily emoji counters last 30 days and channel totals remain until the bot leaves the server |
+| Review tickets | Closing a ticket removes local ticket content, participants and notification history. Location IDs and retry details can remain until Discord cleanup succeeds. Developer profiles and preferences are stored separately until cleared or deleted. Completion logs can remain on Discord |
+| Custom commands and published messages | Content and versions remain until removed through the feature or through manual review |
+| Channel notices and reactions | Notice text and message IDs remain until cleared or the channel or server is removed. Reaction settings and flagged message IDs used to prevent duplicate alerts are cleared when the bot leaves the server |
+| Diagnostics | The console log buffer lasts up to 24 hours. Outgoing request diagnostics last up to 14 days and exclude message content, tokens and user IDs. Exported copies are separate |
 
 ## Your choices and data requests
 
-Use `!mydata 3rdparty` to read the bot's data statements and `!mydata forgetme` to request deletion. Follow the prompts.
+Use `!mydata 3rdparty` to read the installed extensions' data statements. You can request deletion with `!mydata forgetme` or contact us directly.
 
-Contact [gregtech.newhorizons@gmail.com](mailto:gregtech.newhorizons@gmail.com) for corrections, questions, or requests needing manual review. Include your Discord user ID and the records concerned. Keep private evidence out of public channels.
+**What the automated request does**
 
-Automated deletion removes optional personal records, detailed activity, saved roles, and achievement history. It removes your author or editor attribution and deletes character profiles and avatars you created. Shared or published content can remain and may need manual review if it contains personal information.
+- Removes detailed activity, saved roles, achievement history, previous names and optional account snapshots
+- Removes your report messages and attachments from local report records and clears pending audit posts that identify you as the subject or actor
+- Removes your developer profile, closes tickets you authored and removes your reviewer links from other tickets
+- Deletes characters and avatars you created and removes your attribution from shared commands and published character messages
 
-It also removes your developer profile, closes tickets you authored, and removes your reviewer links from other tickets.
+**What needs manual review**
 
-Automated requests do not remove moderation reasons, evidence, verification history, image references, active restrictions, or records needed to complete pending actions. These retained records can be raised for individual review under applicable law and Discord's Developer Terms. A data request does not itself remove a ban or exempt future messages from moderation.
+You can ask us to delete records that the automated process leaves in place, including moderation history, reasons, evidence, verification records and image references. The bot also retains active restrictions, records needed to complete pending actions, report status, reply routing, rate limits and blocks. A deletion request does not lift a ban.
 
-Automated deletion does not erase earlier exports or Discord copies. Contact us about those copies. New activity can create new records after a request.
+Shared content, earlier exports, backups and copies posted to Discord can remain after automated deletion. New activity can create new records.
 
-Updates to this policy will appear here with a revised date.
+For corrections, questions or deletion of records left by the automated process, email [gregtech.newhorizons@gmail.com](mailto:gregtech.newhorizons@gmail.com). Include your Discord user ID and identify the records concerned. You can use this address even if you no longer have server access. Keep private evidence out of public channels.
+
+We will post updates here with a revised date.
