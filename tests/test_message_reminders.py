@@ -100,6 +100,28 @@ class ReminderTests(unittest.IsolatedAsyncioTestCase):
         await self.cog.on_reminder_guild_remove(self.guild)
         self.assertIsNone(self.queue._next())
 
+    async def test_existing_reminders_run_until_space_opens_below_three(self):
+        with patch.object(reminders, "MAX_PENDING", 20):
+            for command_id in range(4):
+                self.assertTrue(await self.queue.add(self.item._replace(command_id=command_id)))
+
+        with patch.object(reminders.commands, "parse_timedelta", return_value=timedelta(days=3), create=True):
+            for command_id in (0, 1):
+                await self.cog.remindme(self.ctx, duration="3d")
+                self.assertIn("limit of 3 pending reminders", self.ctx.send.await_args.args[0])
+                pending = self.queue._next()
+                self.assertEqual(pending.command_id, command_id)
+                await self.queue._process(self.cog, pending)
+            await self.cog.remindme(self.ctx, duration="3d")
+            self.assertIn("I'll ping you here", self.ctx.send.await_args.args[0])
+
+        for command_id in (2, 3, self.ctx.message.id):
+            pending = self.queue._next()
+            self.assertEqual(pending.command_id, command_id)
+            await self.queue._process(self.cog, pending)
+        self.assertIsNone(self.queue._next())
+        self.assertEqual(self.channel.send.await_count, 5)
+
     async def test_rechecks_access_and_deletion_after_waiting_for_admission(self):
         for change in ("access", "leave", "forget"):
             with self.subTest(change=change):

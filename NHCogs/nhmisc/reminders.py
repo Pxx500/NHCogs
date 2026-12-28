@@ -22,7 +22,7 @@ from NHCogs.messages import message
 from NHCogs.storage import SQLiteConnectionManager, SQLiteStore, finish_thread, finish_worker
 
 log = logging.getLogger("red.NHMisc")
-MAX_PENDING = 20
+MAX_PENDING = 3
 MAX_DAYS = 365
 RETRY_SECONDS = 60
 MAX_ERROR_RETRIES = 3
