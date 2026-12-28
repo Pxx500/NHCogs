@@ -39,6 +39,14 @@ def _install_discord_stub():
             self.custom_id = custom_id
             self.callback = None
 
+    class Select:
+        def __init__(self, *, placeholder, options):
+            self.placeholder = placeholder
+            self.options = options
+            self.values = []
+
+    ui.Select = Select
+    discord.SelectOption = types.SimpleNamespace
     ui.View = View
     ui.Button = Button
     discord.ui = ui
@@ -156,6 +164,7 @@ class TicketControlsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [(button.label, button.style, button.custom_id) for button in claimed_view.children],
             [
+                ("Assign", discord.ButtonStyle.primary, "githubtickets:opaque-ticket-token:claim"),
                 ("Unassign", discord.ButtonStyle.secondary, "githubtickets:opaque-ticket-token:unassign"),
             ],
         )
@@ -184,6 +193,7 @@ class TicketControlsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             claimed_calls,
             [
+                ("claim", "opaque-ticket-token", claimed_actor),
                 ("unassign", "opaque-ticket-token", claimed_actor),
             ],
         )
@@ -194,7 +204,7 @@ class TicketControlsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(interaction.response.messages, [])
 
     async def test_failed_action_returns_only_ticket_result_response_ephemerally(self):
-        result = types.SimpleNamespace(success=False, response="This ticket is no longer active")
+        result = types.SimpleNamespace(success=False, unassign_choices=(), response="This ticket is no longer active")
         view, _actor, actor_interactions, calls = self.view(claimed=False, result=result)
         interaction = FakeInteraction()
 
@@ -208,6 +218,27 @@ class TicketControlsTests(unittest.IsolatedAsyncioTestCase):
             "This ticket is no longer active",
             ephemeral=True,
         )
+
+    async def test_ephemeral_unassign_select_uses_fresh_actor_and_selected_id(self):
+        choices = tuple(
+            types.SimpleNamespace(user_id=uid, github_username=f"dev{uid}") for uid in (41, 42)
+        )
+        result = types.SimpleNamespace(success=False, response=None, unassign_choices=choices)
+        view, actor, interactions, _ = self.view(claimed=True, result=result)
+        interaction = FakeInteraction()
+        interaction.guild = None
+        await view.children[1].callback(interaction)
+        reply = interaction.followup.send.await_args
+        self.assertTrue(reply.kwargs["ephemeral"])
+        select = reply.kwargs["view"].children[0]
+        self.assertEqual([o.value for o in select.options], ["41", "42"])
+        select.values = ["42"]
+        view._unassign = mock.AsyncMock(return_value=types.SimpleNamespace(success=True))
+        click = FakeInteraction()
+        await select.callback(click)
+        view._unassign.assert_awaited_once_with("opaque-ticket-token", actor, selected_id=42)
+        self.assertEqual(interactions, [interaction, click])
+        self.assertEqual(click.response.defer_calls, 1)
 
     async def test_unexpected_action_failure_is_logged_and_accepted_ephemerally(self):
         view, _actor, _actor_interactions, _calls = self.view(

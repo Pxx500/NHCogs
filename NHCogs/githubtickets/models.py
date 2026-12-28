@@ -63,6 +63,8 @@ class GitHubOutboxOperation(str, Enum):
     REQUEST_TEAMS = "request_teams"
     ADD_ASSIGNEE = "add_assignee"
     REMOVE_ASSIGNEE = "remove_assignee"
+    REQUEST_REVIEWER = "request_reviewer"
+    REMOVE_REVIEW_REQUEST = "remove_review_request"
 
 
 class GitHubAccountAlreadyLinked(ValueError):
@@ -161,8 +163,8 @@ class ReviewProgress:
     # A new claim has to read the whole timeline once to find the reviewer's earlier reviews
     history_read: bool = False
     rereview_ping_pending: bool = False
-    # When a merge was found that may have resolved the conflicts, until GitHub confirms it
-    conflict_merge_at: datetime | None = None
+    # A pending push or conflict notification for this head must skip this reviewer
+    silent_head_sha: str | None = None
 
     def looks_like(self, other: ReviewProgress) -> bool:
         return (self.status, self.since, self.commits_pushed_at) == (
@@ -170,6 +172,23 @@ class ReviewProgress:
             other.since,
             other.commits_pushed_at,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class AssignedReviewer:
+    user_id: int
+    assigned_at: datetime
+    progress: ReviewProgress
+    github_username: str | None = None
+    github_user_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RequestedReviewer:
+    user_id: int
+    requested_at: datetime
+    github_username: str
+    github_user_id: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,7 +206,6 @@ class Ticket:
     state: TicketState
     direct_target_id: int | None
     current_target_id: int | None
-    assignee_id: int | None
     ping_count: int
     protection_until: datetime | None
     next_action: NextAction | None
@@ -197,7 +215,6 @@ class Ticket:
     pending_ping_automatic: bool | None
     pending_response_deadline: datetime | None
     created_at: datetime
-    # While claimed, this records when the assignment began, independent of metadata edits
     updated_at: datetime
     transition_version: int
     team_ids: tuple[int, ...]
@@ -213,12 +230,39 @@ class Ticket:
     pending_ping_reserved_at: datetime | None = None
     github_direct_target_id: int | None = None
     automatic_ping_count: int = 0
-    review_progress: ReviewProgress = ReviewProgress()
+    assigned: tuple[AssignedReviewer, ...] = ()
+    review_requests: tuple[RequestedReviewer, ...] = ()
+    open_since: datetime | None = None
     has_conflicts: bool = False
+    conflict_merge_at: datetime | None = None
+
+    def reviewer(self, user_id: int) -> AssignedReviewer | None:
+        return next((r for r in self.assigned if r.user_id == user_id), None)
+
+    def request(self, user_id: int) -> RequestedReviewer | None:
+        return next((r for r in self.review_requests if r.user_id == user_id), None)
+
+    @property
+    def overall_reviewer(self) -> AssignedReviewer | None:
+        """The longest waiting reviewer at the highest priority decides the ticket status."""
+        priority = (
+            ReviewStatus.CHANGES_REQUESTED,
+            ReviewStatus.REREVIEW_REQUESTED,
+            ReviewStatus.APPROVED,
+            ReviewStatus.WAITING,
+        )
+        return min(
+            self.assigned,
+            key=lambda r: (priority.index(r.progress.status), r.progress.since or r.assigned_at),
+            default=None,
+        )
 
     @property
     def status_since(self) -> datetime:
-        return self.review_progress.since or self.created_at
+        reviewer = self.overall_reviewer
+        if reviewer is not None:
+            return reviewer.progress.since or reviewer.assigned_at
+        return self.open_since or self.created_at
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,3 +326,5 @@ class PullRequestSyncState:
     notified_review_ids: tuple[str, ...] = ()
     initial_reviews_checked: bool = False
     requested_reviewers: tuple[tuple[int, str], ...] = ()
+    # None means the timeline advanced. An empty tuple means replay starts with no requests.
+    replay_requested_ids: tuple[int, ...] | None = None

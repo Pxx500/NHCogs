@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
+from datetime import datetime
 
 from .models import Profile, ReviewStatus, Ticket, TicketState
 
@@ -25,21 +26,31 @@ def group_my_tickets(
     for_you: list[Ticket] = []
     for_others: list[Ticket] = []
     in_teams: list[Ticket] = []
-    for ticket in sorted(tickets, key=lambda item: (item.status_since, item.ticket_id)):
-        is_author = _is_author(ticket, user_id, profile)
-        if ticket.state is TicketState.CLAIMED:
-            status = ticket.review_progress.status
-            is_reviewer = ticket.assignee_id == user_id
-            if not is_author and not is_reviewer:
-                continue
-            your_turn = (
-                is_author
-                if status is ReviewStatus.CHANGES_REQUESTED
-                else is_reviewer and status is not ReviewStatus.APPROVED
-            )
+
+    def order(ticket: Ticket) -> tuple[datetime, int]:
+        if not is_author(ticket, user_id, profile):
+            reviewer = ticket.reviewer(user_id)
+            if reviewer:
+                return reviewer.progress.since or reviewer.assigned_at, ticket.ticket_id
+            request = ticket.request(user_id)
+            if request:
+                return request.requested_at, ticket.ticket_id
+        return ticket.status_since, ticket.ticket_id
+
+    for ticket in sorted(tickets, key=order):
+        author = is_author(ticket, user_id, profile)
+        reviewer = ticket.reviewer(user_id)
+        if author:
+            overall = ticket.overall_reviewer
+            your_turn = overall and overall.progress.status is ReviewStatus.CHANGES_REQUESTED
             (for_you if your_turn else for_others).append(ticket)
-        elif is_author:
-            for_others.append(ticket)
+        elif reviewer:
+            waiting = reviewer.progress.status in (ReviewStatus.WAITING, ReviewStatus.REREVIEW_REQUESTED)
+            (for_you if waiting else for_others).append(ticket)
+        elif ticket.request(user_id):
+            for_you.append(ticket)
+        elif ticket.state is TicketState.CLAIMED:
+            continue
         elif ticket.current_target_id == user_id:
             for_you.append(ticket)
         elif (
@@ -50,7 +61,7 @@ def group_my_tickets(
     return MyTickets(tuple(for_you), tuple(for_others), tuple(in_teams))
 
 
-def _is_author(ticket: Ticket, user_id: int, profile: Profile | None) -> bool:
+def is_author(ticket: Ticket, user_id: int, profile: Profile | None) -> bool:
     if ticket.author_id == user_id:
         return True
     return (

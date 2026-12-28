@@ -44,7 +44,7 @@ def advance_review_progress(
             elif event.review_state == "commented" and current.event_id is None:
                 # Remembers that a later review request is a repeated one
                 current = replace(current, event_id=event.event_id)
-        elif event.kind == "review_requested" and current.event_id is not None:
+        elif event.kind == "review_requested" and not event.requested_by_bot and current.event_id is not None:
             current = _decide(progress, ReviewStatus.REREVIEW_REQUESTED, event)
     return current
 
@@ -56,4 +56,7 @@ def _decide(
     if status is ReviewStatus.WAITING and initial.since is not None:
         # The reviewer cannot keep anyone waiting before claiming the ticket
         since = max(since, initial.since)
-    return ReviewProgress(status, since, event.event_id, history_read=initial.history_read)
+    return ReviewProgress(
+        status, since, event.event_id, history_read=initial.history_read,
+        silent_head_sha=initial.silent_head_sha,
+    )

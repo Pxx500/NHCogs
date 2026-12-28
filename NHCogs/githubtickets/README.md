@@ -34,7 +34,7 @@ GitHub Tickets requires a GitHub App installed on the target GitHub organization
 
 Configure the GitHub App with these permissions:
 
-- **Pull requests**: Read & write (read PR metadata and requested teams, request team reviewers)
+- **Pull requests**: Read & write (read PR metadata and reviews, request team and individual reviews, remove individual requests)
 - **Issues**: Read & write (apply and remove the `Discord Ticket` label, add and remove assignees, read issue timelines)
 - **Members**: Read-only (list organization teams and team members)
 - **Webhooks**: Disabled, unless you use the [webhook relay](#webhook-relay)
@@ -110,7 +110,7 @@ The available ping behaviors are:
 - Direct then wait pings the selected reviewer immediately and does not fall back to automatic routing
 - Direct then automatic pings the selected reviewer immediately, waits for the direct response time, then starts automatic routing
 
-If the PR already has an eligible GitHub assignee or an active pre-creation `Approve` / `Request changes` review when initial GitHub sync runs, that reviewer claims the ticket and cancels any remaining scheduled pings (including direct routing). Individual GitHub `requested_reviewers` on automatic tickets bypass the volunteer window to schedule a direct reviewer ping (falling back to automatic team routing if matched teams exist).
+All eligible GitHub assignees join the ticket during initial sync. If nobody takes it, one eligible earlier approval or request for changes can claim it. The first claim cancels remaining scheduled pings, including direct routing. Individual GitHub `requested_reviewers` on automatic tickets bypass the volunteer window to schedule a direct reviewer ping (falling back to automatic team routing if matched teams exist).
 
 ### See your tickets
 
@@ -118,8 +118,8 @@ If the PR already has an eligible GitHub assignee or an active pre-creation `App
 
 Shows a private list of the server's active tickets that involve you, with the longest wait first. Available to participants. Each entry links to the pull request and the Discord ticket. Long lists are split into several messages.
 
-- **Waiting for you**: tickets you claimed that wait for your review, your own PRs with requested changes, and tickets that pinged you and are waiting for your response
-- **Waiting for others**: your other PRs, and tickets you claimed that you approved or requested changes on
+- **Waiting for you**: tickets waiting for your review or re-review, unanswered individual GitHub requests, your own PRs where any assigned reviewer requested changes, and tickets waiting for your response to a ping
+- **Waiting for others**: your other PRs and tickets where you approved or requested changes. Reviewers see their own status and wait time. Authors see the overall ticket status
 - **Open in your teams**: tickets without a reviewer in your GitHub review teams, except your own and those you declined or unassigned yourself from
 
 ### Manage your developer profile
@@ -286,26 +286,26 @@ Lists are sorted alphabetically by Discord username and show the member mention,
 
 ## Ticket controls and two-way GitHub sync
 
-Open tickets show Assign and Decline. Claimed tickets show Unassign.
+Open tickets show **Assign** and **Decline**. Claimed tickets show **Assign** and **Unassign**. Several people can take the same ticket. **Assigned** shows each person's review status and how long it has lasted. **Review requested** lists eligible linked people individually requested on GitHub, with the time of the request. They move to **Assigned** when they take the ticket, approve or request changes. Withdrawing a request or submitting a comment review removes the request.
 
-Every ticket shows its status and how long it has lasted. The status follows the reviewer who claimed the ticket, so reviews from other people do not change it:
+The first matching row determines the ticket color. Unanswered requests do not affect it.
 
-| Status | Meaning | Color |
+| Status | Condition | Color |
 |---|---|---|
-| Needs reviewer | Nobody has claimed the ticket | Yellow |
-| Waiting for review | The reviewer has not approved or requested changes, or their review was dismissed | Blue |
-| Changes requested | The reviewer requested changes and the author has to respond | Red |
-| Re-review requested | The reviewer has reviewed the PR and the author requested their review again on GitHub | Blue |
-| Approved | The reviewer approved the PR | Green |
+| Needs reviewer | Nobody is assigned | Yellow |
+| Changes requested | Any assigned reviewer requested changes | Red |
+| Re-review requested | An assigned reviewer was asked to review again, even after approval | Blue |
+| Approved | At least one assigned reviewer approved, even if others are waiting | Green |
+| Waiting for review | All assigned reviewers are waiting or their reviews were dismissed | Blue |
 
 A ticket also shows **Has conflicts** while GitHub reports that the PR cannot be merged because of conflicts. GitHub sends no webhook when another merged PR causes them, so this can take until the next poll.
 
 New commits do not change the status. **Changes requested** and **Approved** show when the bot last noticed new commits, except merges of the base branch. Review comments do not change the status either.
 
-A pinged target is only being asked to review. The main ticket shows Reviewer only after that person or another participant successfully assigns themselves to the ticket.
-
-- A participant, a member with Manage Messages, or the selected direct reviewer can assign or decline an open ticket
-- The assignee or a member with Manage Messages can unassign a claimed ticket
+- A participant, a member with Manage Messages, or the selected direct reviewer can assign themselves or decline an open ticket. They can still assign themselves after someone else takes it
+- **Unassign** removes you from either group. If you have Manage Messages and are in neither group, it removes the only assignee or asks you privately to choose one of several assignees
+- Review requests and review progress stay with the linked GitHub account. Clearing or changing the link removes the old request. An assignment stays on Discord. Reconnecting the same account checks for reviews submitted while disconnected. Unassign cancels pending assignment and request writes and leaves an unrelated GitHub account alone. If you claimed before linking, your first link supplies your review history
+- Automatic routing stops at the first assignment and resumes only when the last assigned person leaves
 - Closing, merging, converting to draft, or removing the `Discord Ticket` label on GitHub removes the Discord ticket automatically, and moderators can also delete the ticket message or thread directly on Discord
 - Declining or unassigning excludes that member from future pings for the same ticket
 - Ticket activity postpones only automatic pings by the configured protection period
@@ -315,8 +315,8 @@ A pinged target is only being asked to review. The main ticket shows Reviewer on
 All GitHub writes go through a durable SQLite outbox with automatic retry and backoff:
 
 - Creating a ticket via `/newticket` adds the `Discord Ticket` label and requests any selected review teams not already requested on the PR
-- Assigning a ticket on Discord adds the reviewer's linked GitHub account as a PR assignee (without sending native GitHub user review requests)
-- Unassigning a ticket on Discord removes the reviewer's linked GitHub account from PR assignees
+- **Assign** adds the linked account as a PR assignee and requests an individual review. At delivery time, the bot checks GitHub for an existing request and any submitted review, including comments, to avoid sending a duplicate request or asking for a re-review. Its own request does not trigger a Discord ping. If GitHub cannot request the person, the assignment stays
+- **Unassign** removes the linked account from PR assignees and withdraws its review request. **Decline** also withdraws the review request
 - Deleting the ticket message, thread or channel on Discord removes the affected tickets and queues removal of the `Discord Ticket` label from each PR
 
 ### Inbound sync (GitHub to Discord)
@@ -330,12 +330,14 @@ The cog polls GitHub and respects rate-limit headers, using conditional requests
   - Closing, merging, converting to draft, or removing the `Discord Ticket` label closes and removes the Discord ticket
   - Title changes and requested review team changes update the Discord ticket message
   - Individual GitHub `requested_reviewers` on open tickets schedule direct reviewer pings in the ticket thread for linked eligible participants (respecting `No ping`, `Direct then wait`, active/pending pings, and previous pings or exclusions, and falling back to automatic team routing if matched review teams exist)
-  - GitHub assignments and active `Approve` or `Request changes` reviews can claim a ticket for a linked, eligible participant. When a review claims a ticket, the bot adds the reviewer to the PR assignees. The first eligible reviewer keeps the ticket until unassigned. Removing an assignee overrides their earlier reviews, even within the same poll. A qualifying review after removal can claim the ticket again. For events in the same second, GitHub timeline order decides which came last
+  - Each eligible linked GitHub assignee joins the ticket. Removing one on GitHub removes only that person from **Assigned** and cancels any queued review request for them. An approval or request for changes adds an individually requested reviewer to the assignees on both services. The request must still be active when the review is submitted. A withdrawal or comment review ends it. Other reviewers can claim this way only while nobody is assigned. Removing an assignee overrides earlier reviews, including within the same poll. A qualifying review after removal can claim the ticket again. GitHub timeline order breaks ties within a second
   - The bot checks reviews from before ticket creation once, when establishing the timeline baseline. Current assignees and newer reviews take priority. For historical reviews the bot skips dismissed reviews, reviewers who declined on Discord and truncated timelines. It does not backfill tickets that already had a baseline before the upgrade
-  - PR activity pings post in the ticket thread for participants who have them enabled: PR approvals, change requests, and review comments ping the linked PR author (skipping bots and self-reviews, collapsing multiple new reviews from the same reviewer in one poll), and new commits or force-pushes on claimed PRs ping the assigned reviewer (skipping initial baseline and reviewer self-force-pushes). Merging the base branch into the PR does not ping. If the PR had conflicts and GitHub confirms that the merge resolved them, the reviewer gets a separate conflict ping. The bot can miss conflicts that were resolved before it noticed them. Requesting a review again from the assigned reviewer pings them once, even when several requests are found together, and replaces the push ping when both are found together. If delivery fails, the bot retries the re-review notification without sending a separate push ping. Re-review requests use the same preference as author pushes
+  - Approvals, change requests and review comments ping the linked PR author in the thread. The bot skips bots and self-reviews and combines multiple new reviews from the same person in one poll
+  - New commits or force-pushes send one thread message mentioning all assigned reviewers who enabled author push notifications. The bot skips the initial baseline, people who just joined, bot force-pushes and the person who force-pushed. Merging the base branch sends a message only if GitHub confirms that it resolved known conflicts
+  - A re-review request made after assignment pings only that reviewer and replaces their push or conflict notification for the same change. Re-review requests use the author push preference. Failed notifications retry independently
   - A new individual review request on a claimed ticket pings the requested reviewer even though someone else holds the ticket. It counts as their ping for the ticket, so routing does not ping them again if the ticket opens up
   - A new individual review request for someone the bot already pinged on the ticket pings them again with the same re-review message and preference. It does not schedule another routing ping or restart the response deadline
-  - When one of these events cannot ping its recipient, the bot still posts the message, names their GitHub account and adds the reason: `(unknown Discord user)` when the account is not linked or `(pings disabled)` when they turned off that notification. Nothing is posted about reviews of PRs opened by bots, or about pushes when the assigned reviewer has no developer profile
+  - When one of these events cannot ping its recipient, the bot still posts the message, names their GitHub account and adds the reason: `(unknown Discord user)` when the account is not linked or `(pings disabled)` when they turned off that notification. Nothing is posted about reviews of PRs opened by bots, or about pushes when none of the assigned reviewers have developer profiles. Group messages list reasons only when nobody can be pinged. If a group exceeds Discord’s message or mention limit, the message counts the remaining reviewers and pings only the people shown
   - A new individual review request that pings nobody is posted once as `Review requested from <account>` with the reason. Besides an unlinked account, the reason can be missing access to tickets, pings disabled for the ticket, or the member having opened, declined or been unassigned from the ticket. Requests that already existed when the ticket was created are included. Reviewers waiting for their turn to be pinged are not reported, even if someone else claims the ticket first
 - **Team reconciliation (every 24 hours)**: refreshes leaf sub-teams and team memberships under the configured parent team and backfills GitHub user IDs and renamed logins on stored profiles
 

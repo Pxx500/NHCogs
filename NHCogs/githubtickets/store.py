@@ -23,6 +23,7 @@ from NHCogs.storage import (
 from .github_app import GitHubTeam, GitHubUser, normalize_github_search_query
 from .models import (
     TICKET_LABEL,
+    AssignedReviewer,
     CandidateHistory,
     DuplicateTicketError,
     ExclusionReason,
@@ -36,6 +37,7 @@ from .models import (
     PresenceTier,
     Profile,
     PullRequestSyncState,
+    RequestedReviewer,
     ReviewProgress,
     ReviewStatus,
     ReviewTeam,
@@ -51,11 +53,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
 
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 _FUZZY_SEARCH_THRESHOLD = 0.6
-_RESET_REVIEW_PROGRESS = """review_status = 'waiting', review_event_id = NULL,
-    commits_pushed_at = NULL, review_history_read = 0, rereview_ping_pending = 0,
-    conflict_merge_at = NULL"""
 
 
 def _serialize_datetime(value: datetime) -> str:
@@ -110,6 +109,17 @@ def _decode_profile(row: sqlite3.Row) -> Profile:
     )
 
 
+# A Discord account can change GitHub links while the ticket is active.
+_REVIEWER_PROFILE = """
+    profiles p ON p.guild_id = ? AND p.user_id = r.user_id AND (
+        p.github_user_id = r.github_id OR (
+            (p.github_user_id IS NULL OR r.github_id IS NULL)
+            AND p.github_username = r.github_login COLLATE NOCASE
+        )
+    )
+"""
+
+
 def _decode_ticket(connection: sqlite3.Connection, row: sqlite3.Row) -> Ticket:
     team_ids = tuple(
         int(team_row["team_id"])
@@ -145,7 +155,6 @@ def _decode_ticket(connection: sqlite3.Connection, row: sqlite3.Row) -> Ticket:
             if row["current_target_id"] is not None
             else None
         ),
-        assignee_id=int(row["assignee_id"]) if row["assignee_id"] is not None else None,
         ping_count=int(row["ping_count"]),
         protection_until=_deserialize_optional_datetime(row["protection_until"]),
         next_action=(
@@ -192,17 +201,47 @@ def _decode_ticket(connection: sqlite3.Connection, row: sqlite3.Row) -> Ticket:
             else None
         ),
         automatic_ping_count=_automatic_ping_count(connection, int(row["ticket_id"])),
-        review_progress=ReviewProgress(
-            status=ReviewStatus(str(row["review_status"])),
-            since=_deserialize_optional_datetime(row["review_status_at"]),
-            event_id=(
-                str(row["review_event_id"]) if row["review_event_id"] is not None else None
-            ),
-            commits_pushed_at=_deserialize_optional_datetime(row["commits_pushed_at"]),
-            history_read=bool(row["review_history_read"]),
-            rereview_ping_pending=bool(row["rereview_ping_pending"]),
-            conflict_merge_at=_deserialize_optional_datetime(row["conflict_merge_at"]),
+        assigned=tuple(
+            AssignedReviewer(
+                user_id=r["user_id"],
+                assigned_at=_deserialize_datetime(r["assigned_at"]),
+                progress=ReviewProgress(
+                    status=ReviewStatus(r["review_status"]),
+                    since=_deserialize_optional_datetime(r["review_status_at"]),
+                    event_id=r["review_event_id"],
+                    commits_pushed_at=_deserialize_optional_datetime(r["commits_pushed_at"]),
+                    history_read=bool(r["review_history_read"]),
+                    rereview_ping_pending=bool(r["rereview_ping_pending"]),
+                    silent_head_sha=r["silent_head_sha"],
+                ),
+                github_username=r["github_username"],
+                github_user_id=r["github_user_id"],
+            )
+            for r in connection.execute(
+                f"""
+                SELECT r.*, p.github_username, p.github_user_id FROM ticket_reviewers r
+                LEFT JOIN {_REVIEWER_PROFILE}
+                WHERE r.ticket_id = ? ORDER BY r.assigned_at, r.user_id
+                """,
+                (row["guild_id"], row["ticket_id"]),
+            )
         ),
+        review_requests=tuple(
+            RequestedReviewer(
+                r["user_id"], _deserialize_datetime(r["requested_at"]), r["github_username"], r["github_id"]
+            )
+            for r in connection.execute(
+                f"""
+                SELECT r.*, p.github_username FROM ticket_review_requests r
+                JOIN {_REVIEWER_PROFILE}
+                WHERE r.ticket_id = ? AND p.github_username IS NOT NULL
+                ORDER BY r.requested_at, r.user_id
+                """,
+                (row["guild_id"], row["ticket_id"]),
+            )
+        ),
+        open_since=_deserialize_optional_datetime(row["review_status_at"]),
+        conflict_merge_at=_deserialize_optional_datetime(row["conflict_merge_at"]),
         has_conflicts=bool(row["has_conflicts"]),
     )
 
@@ -332,63 +371,7 @@ def _minimize_persisted_data_v2(connection: sqlite3.Connection) -> None:
     )
 
 
-def _upgrade_to_github_teams_polling_v3(connection: sqlite3.Connection) -> None:
-    # Clean cutover: drop pre-GitHub-App categories and tickets while preserving profiles.
-    for table in (
-        "ticket_categories",
-        "ticket_exclusions",
-        "ticket_pings",
-        "tickets",
-        "profile_categories",
-        "categories",
-    ):
-        connection.execute(f"DROP TABLE IF EXISTS {table}")
-
-    profile_columns = {
-        str(row["name"])
-        for row in connection.execute("PRAGMA table_info(profiles)").fetchall()
-    }
-    if "github_user_id" not in profile_columns:
-        connection.execute("ALTER TABLE profiles ADD COLUMN github_user_id INTEGER")
-
-    schema = """
-        CREATE INDEX IF NOT EXISTS idx_profiles_guild
-            ON profiles (guild_id, user_id);
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_github_user_id
-            ON profiles (guild_id, github_user_id)
-            WHERE github_user_id IS NOT NULL;
-
-        CREATE TABLE github_teams (
-            guild_id INTEGER NOT NULL,
-            team_id INTEGER NOT NULL,
-            slug TEXT NOT NULL,
-            name TEXT NOT NULL,
-            excluded INTEGER NOT NULL DEFAULT 0 CHECK (excluded IN (0, 1)),
-            updated_at TEXT NOT NULL,
-            PRIMARY KEY (guild_id, team_id)
-        );
-
-        CREATE TABLE github_team_members (
-            guild_id INTEGER NOT NULL,
-            team_id INTEGER NOT NULL,
-            github_user_id INTEGER NOT NULL,
-            github_login TEXT NOT NULL,
-            PRIMARY KEY (guild_id, team_id, github_user_id),
-            FOREIGN KEY (guild_id, team_id)
-                REFERENCES github_teams (guild_id, team_id) ON DELETE CASCADE
-        );
-
-        CREATE TABLE github_excluded_teams (
-            guild_id INTEGER NOT NULL,
-            team_id INTEGER NOT NULL,
-            PRIMARY KEY (guild_id, team_id)
-        );
-
-        CREATE TABLE github_team_sync_state (
-            guild_id INTEGER PRIMARY KEY,
-            last_synced_at TEXT NOT NULL
-        );
-
+_TICKETS_SCHEMA = """
         CREATE TABLE tickets (
             ticket_id INTEGER PRIMARY KEY AUTOINCREMENT,
             public_token TEXT NOT NULL UNIQUE,
@@ -417,7 +400,7 @@ def _upgrade_to_github_teams_polling_v3(connection: sqlite3.Connection) -> None:
             ),
             direct_target_id INTEGER,
             current_target_id INTEGER,
-            assignee_id INTEGER,
+            {reviewer_columns}
             ping_count INTEGER NOT NULL DEFAULT 0 CHECK (ping_count >= 0),
             protection_until TEXT,
             next_action TEXT CHECK (
@@ -457,6 +440,82 @@ def _upgrade_to_github_teams_polling_v3(connection: sqlite3.Connection) -> None:
                     AND pending_response_deadline IS NOT NULL)
             )
         );
+"""
+
+_TICKET_INDEXES = """
+        CREATE UNIQUE INDEX idx_tickets_active_pr
+            ON tickets (guild_id, repository_id, pr_number)
+            WHERE state IN ('creating', 'open', 'claimed')
+              AND repository_id > 0 AND pr_number > 0;
+        CREATE INDEX idx_ticket_deadlines ON tickets (next_action_at, ticket_id)
+            WHERE next_action_at IS NOT NULL;
+        CREATE INDEX idx_ticket_message ON tickets (message_id)
+            WHERE message_id IS NOT NULL;
+        CREATE INDEX idx_ticket_thread ON tickets (thread_id)
+            WHERE thread_id IS NOT NULL;
+"""
+
+
+def _upgrade_to_github_teams_polling_v3(connection: sqlite3.Connection) -> None:
+    # Clean cutover: drop pre-GitHub-App categories and tickets while preserving profiles.
+    for table in (
+        "ticket_categories",
+        "ticket_exclusions",
+        "ticket_pings",
+        "tickets",
+        "profile_categories",
+        "categories",
+    ):
+        connection.execute(f"DROP TABLE IF EXISTS {table}")
+
+    profile_columns = {
+        str(row["name"])
+        for row in connection.execute("PRAGMA table_info(profiles)").fetchall()
+    }
+    if "github_user_id" not in profile_columns:
+        connection.execute("ALTER TABLE profiles ADD COLUMN github_user_id INTEGER")
+
+    tickets_schema = _TICKETS_SCHEMA.format(reviewer_columns="assignee_id INTEGER,")
+    ticket_indexes = _TICKET_INDEXES
+    schema = f"""
+        CREATE INDEX IF NOT EXISTS idx_profiles_guild
+            ON profiles (guild_id, user_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_github_user_id
+            ON profiles (guild_id, github_user_id)
+            WHERE github_user_id IS NOT NULL;
+
+        CREATE TABLE github_teams (
+            guild_id INTEGER NOT NULL,
+            team_id INTEGER NOT NULL,
+            slug TEXT NOT NULL,
+            name TEXT NOT NULL,
+            excluded INTEGER NOT NULL DEFAULT 0 CHECK (excluded IN (0, 1)),
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (guild_id, team_id)
+        );
+
+        CREATE TABLE github_team_members (
+            guild_id INTEGER NOT NULL,
+            team_id INTEGER NOT NULL,
+            github_user_id INTEGER NOT NULL,
+            github_login TEXT NOT NULL,
+            PRIMARY KEY (guild_id, team_id, github_user_id),
+            FOREIGN KEY (guild_id, team_id)
+                REFERENCES github_teams (guild_id, team_id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE github_excluded_teams (
+            guild_id INTEGER NOT NULL,
+            team_id INTEGER NOT NULL,
+            PRIMARY KEY (guild_id, team_id)
+        );
+
+        CREATE TABLE github_team_sync_state (
+            guild_id INTEGER PRIMARY KEY,
+            last_synced_at TEXT NOT NULL
+        );
+
+{tickets_schema}
 
         CREATE TABLE ticket_teams (
             ticket_id INTEGER NOT NULL,
@@ -551,16 +610,7 @@ def _upgrade_to_github_teams_polling_v3(connection: sqlite3.Connection) -> None:
             ON github_team_members (guild_id, github_user_id);
         CREATE INDEX idx_github_team_members_login
             ON github_team_members (guild_id, github_login COLLATE NOCASE);
-        CREATE UNIQUE INDEX idx_tickets_active_pr
-            ON tickets (guild_id, repository_id, pr_number)
-            WHERE state IN ('creating', 'open', 'claimed')
-              AND repository_id > 0 AND pr_number > 0;
-        CREATE INDEX idx_ticket_deadlines ON tickets (next_action_at, ticket_id)
-            WHERE next_action_at IS NOT NULL;
-        CREATE INDEX idx_ticket_message ON tickets (message_id)
-            WHERE message_id IS NOT NULL;
-        CREATE INDEX idx_ticket_thread ON tickets (thread_id)
-            WHERE thread_id IS NOT NULL;
+{ticket_indexes}
         CREATE INDEX idx_ticket_assignee ON tickets (guild_id, assignee_id)
             WHERE assignee_id IS NOT NULL;
         CREATE INDEX idx_ticket_pings_target
@@ -584,7 +634,10 @@ def _minimize_finishing_tickets(
     if ticket_id is not None:
         condition += " AND ticket_id = ?"
         parameters = (ticket_id,)
-    for table in ("ticket_teams", "ticket_exclusions", "ticket_pings"):
+    for table in (
+        "ticket_teams", "ticket_exclusions", "ticket_pings",
+        "ticket_reviewers", "ticket_review_requests",
+    ):
         connection.execute(
             f"DELETE FROM {table} WHERE ticket_id IN (SELECT ticket_id FROM tickets WHERE {condition})",
             parameters,
@@ -597,12 +650,12 @@ def _minimize_finishing_tickets(
             pending_github_sync = NULL,
             routing_mode = 'none', direct_target_id = NULL,
             github_direct_target_id = NULL,
-            current_target_id = NULL, assignee_id = NULL, ping_count = 0,
+            current_target_id = NULL, ping_count = 0,
             protection_until = NULL, next_action = NULL, next_action_at = NULL,
             pending_target_id = NULL, pending_presence_tier = NULL,
             pending_ping_automatic = NULL, pending_ping_reserved_at = NULL,
             pending_response_deadline = NULL, review_status_at = NULL,
-            {_RESET_REVIEW_PROGRESS}, has_conflicts = 0, created_at = '1970-01-01T00:00:00+00:00'
+            conflict_merge_at = NULL, has_conflicts = 0, created_at = '1970-01-01T00:00:00+00:00'
             WHERE {condition}""",
         parameters,
     )
@@ -711,6 +764,152 @@ def _add_ticket_conflicts_v9(connection: sqlite3.Connection) -> None:
     connection.execute("UPDATE github_pr_sync SET pr_etag = NULL")
 
 
+def _rebuild_tickets_v10(connection: sqlite3.Connection) -> None:
+    # DROP TABLE cascades with foreign keys enabled. Keep the child tables (and
+    # their indexes) intact, staging their rows within the migration transaction.
+    children = ("ticket_teams", "ticket_exclusions", "ticket_pings")
+    for table in children:
+        connection.execute(f"CREATE TEMP TABLE {table}_v9 AS SELECT * FROM {table}")
+        connection.execute(f"DELETE FROM {table}")
+    sequence = connection.execute("SELECT seq FROM sqlite_sequence WHERE name = 'tickets'").fetchone()
+    connection.execute("CREATE TEMP TABLE tickets_v9 AS SELECT * FROM tickets")
+    connection.execute("DROP TABLE tickets")
+    connection.execute(_TICKETS_SCHEMA.format(reviewer_columns="""
+        github_direct_target_id INTEGER,
+        review_status_at TEXT,
+        has_conflicts INTEGER NOT NULL DEFAULT 0 CHECK (has_conflicts IN (0, 1)),
+        conflict_merge_at TEXT,
+    """))
+    columns = """
+        ticket_id, public_token, guild_id, channel_id, message_id, thread_id, author_id,
+        pr_title, pr_url, team_display, repository_id, pr_number, repository_full_name,
+        github_pr_id, github_author_id, github_author_login, pending_github_sync,
+        routing_mode, state, direct_target_id, current_target_id, ping_count,
+        protection_until, next_action, next_action_at, pending_target_id,
+        pending_presence_tier, pending_ping_automatic, pending_ping_reserved_at,
+        pending_response_deadline, created_at, updated_at, projection_sync_at,
+        transition_version, github_direct_target_id, review_status_at,
+        has_conflicts, conflict_merge_at
+    """
+    connection.execute(f"INSERT INTO tickets ({columns}) SELECT {columns} FROM tickets_v9")
+    if sequence is not None:
+        connection.execute("UPDATE sqlite_sequence SET seq = ? WHERE name = 'tickets'", (sequence[0],))
+    for statement in _TICKET_INDEXES.split(";"):
+        if statement.strip():
+            connection.execute(statement)
+    for table in children:
+        connection.execute(f"INSERT INTO {table} SELECT * FROM {table}_v9")
+        connection.execute(f"DROP TABLE {table}_v9")
+
+
+def _add_multiple_reviewers_v10(connection: sqlite3.Connection) -> None:
+    _rebuild_tickets_v10(connection)
+    connection.execute(
+        """
+        CREATE TABLE ticket_reviewers (
+            ticket_id INTEGER NOT NULL REFERENCES tickets(ticket_id) ON DELETE CASCADE,
+            user_id INTEGER NOT NULL,
+            assigned_at TEXT NOT NULL,
+            review_status TEXT NOT NULL DEFAULT 'waiting' CHECK (review_status IN (
+                'waiting', 'changes_requested', 'rereview_requested', 'approved'
+            )),
+            review_status_at TEXT,
+            review_event_id TEXT,
+            commits_pushed_at TEXT,
+            review_history_read INTEGER NOT NULL DEFAULT 0 CHECK (review_history_read IN (0, 1)),
+            rereview_ping_pending INTEGER NOT NULL DEFAULT 0 CHECK (rereview_ping_pending IN (0, 1)),
+            silent_head_sha TEXT,
+            github_id INTEGER,
+            github_login TEXT,
+            PRIMARY KEY (ticket_id, user_id)
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE ticket_review_requests (
+            ticket_id INTEGER NOT NULL REFERENCES tickets(ticket_id) ON DELETE CASCADE,
+            user_id INTEGER NOT NULL,
+            requested_at TEXT NOT NULL,
+            github_id INTEGER NOT NULL,
+            github_login TEXT NOT NULL,
+            PRIMARY KEY (ticket_id, user_id)
+        )
+        """
+    )
+    for table in ("ticket_reviewers", "ticket_review_requests"):
+        connection.execute(f"CREATE INDEX idx_{table}_user ON {table} (user_id)")
+    connection.execute(
+        """
+        INSERT INTO ticket_reviewers (
+            ticket_id, user_id, assigned_at, review_status, review_status_at, review_event_id,
+            commits_pushed_at, review_history_read, rereview_ping_pending, github_id, github_login
+        )
+        SELECT t.ticket_id, t.assignee_id, t.updated_at, t.review_status, t.review_status_at,
+               t.review_event_id, t.commits_pushed_at, t.review_history_read, t.rereview_ping_pending,
+               p.github_user_id, p.github_username
+        FROM tickets_v9 t
+        LEFT JOIN profiles p ON p.guild_id = t.guild_id AND p.user_id = t.assignee_id
+        WHERE t.assignee_id IS NOT NULL
+        """
+    )
+    connection.execute("DROP TABLE tickets_v9")
+    connection.execute(
+        """
+        UPDATE tickets SET projection_sync_at = COALESCE(projection_sync_at, updated_at),
+            transition_version = transition_version + 1
+        WHERE state IN ('open', 'claimed')
+        """
+    )
+    # Re-resolve requests with live Discord permissions, retaining the notification cursor
+    connection.execute("ALTER TABLE github_pr_sync ADD COLUMN replay_requested_ids TEXT")
+    connection.execute("UPDATE github_pr_sync SET pr_etag = NULL")
+    connection.execute("ALTER TABLE github_outbox RENAME TO github_outbox_v9")
+    connection.execute(
+        """
+        CREATE TABLE github_outbox (
+            outbox_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id INTEGER NOT NULL,
+            repository_id INTEGER NOT NULL,
+            pr_number INTEGER NOT NULL,
+            repository_full_name TEXT NOT NULL,
+            operation TEXT NOT NULL CHECK (operation IN (
+                'add_label', 'remove_label', 'request_teams', 'add_assignee',
+                'remove_assignee', 'request_reviewer', 'remove_review_request'
+            )),
+            payload TEXT NOT NULL,
+            actor_user_id INTEGER,
+            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'failed')),
+            attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+            next_attempt_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    columns = """
+        outbox_id, guild_id, repository_id, pr_number, repository_full_name, operation,
+        payload, actor_user_id, status, attempts, next_attempt_at, created_at, updated_at
+    """
+    connection.execute(f"INSERT INTO github_outbox ({columns}) SELECT {columns} FROM github_outbox_v9")
+    connection.execute(
+        """
+        UPDATE sqlite_sequence SET seq = (
+            SELECT seq FROM sqlite_sequence WHERE name = 'github_outbox_v9'
+        ) WHERE name = 'github_outbox' AND EXISTS (
+            SELECT 1 FROM sqlite_sequence WHERE name = 'github_outbox_v9'
+        )
+        """
+    )
+    connection.execute("DROP TABLE github_outbox_v9")
+    connection.execute(
+        "CREATE INDEX idx_github_outbox_due ON github_outbox (status, next_attempt_at, outbox_id)"
+    )
+    connection.execute(
+        "CREATE INDEX idx_github_outbox_pr ON github_outbox (guild_id, repository_id, pr_number, operation)"
+    )
+
+
 MIGRATIONS = (
     _create_schema_v1,
     _minimize_persisted_data_v2,
@@ -721,6 +920,7 @@ MIGRATIONS = (
     _add_github_requested_reviewers_v7,
     _add_review_progress_v8,
     _add_ticket_conflicts_v9,
+    _add_multiple_reviewers_v10,
 )
 
 
@@ -1094,12 +1294,12 @@ class GitHubTicketsStore(SQLiteStore):
             )
 
     async def record_review_request_ping(
-        self, ticket_id: int, user_id: int, sent_at: datetime
+        self, ticket_id: int, user_id: int, github_user: GitHubUser, sent_at: datetime
     ) -> None:
         """Remember a ping sent outside routing, which has no response deadline."""
         async with self._lock:
             await asyncio.to_thread(
-                self._record_review_request_ping_sync, ticket_id, user_id, sent_at
+                self._record_review_request_ping_sync, ticket_id, user_id, github_user, sent_at
             )
 
     async def create_ticket(self, new_ticket: NewTicket) -> Ticket:
@@ -1359,7 +1559,9 @@ class GitHubTicketsStore(SQLiteStore):
         updated_at: datetime,
         *,
         queue_github_assign: bool = False,
+        request_review: bool = False,
         respect_exclusions: bool = False,
+        github_user: GitHubUser | None = None,
     ) -> bool:
         async with self._lock:
             return await asyncio.to_thread(
@@ -1369,7 +1571,9 @@ class GitHubTicketsStore(SQLiteStore):
                 protection_until,
                 updated_at,
                 queue_github_assign=queue_github_assign,
+                request_review=request_review,
                 respect_exclusions=respect_exclusions,
+                github_user=github_user,
             )
 
     async def decline(
@@ -1394,6 +1598,7 @@ class GitHubTicketsStore(SQLiteStore):
     async def unassign(
         self,
         ticket_id: int,
+        user_id: int,
         *,
         protection_until: datetime,
         next_action: NextAction | None,
@@ -1405,6 +1610,7 @@ class GitHubTicketsStore(SQLiteStore):
             return await asyncio.to_thread(
                 self._unassign_sync,
                 ticket_id,
+                user_id,
                 (protection_until, next_action, next_action_at, updated_at),
                 queue_github_unassign,
             )
@@ -2586,6 +2792,20 @@ class GitHubTicketsStore(SQLiteStore):
                             )
                         )
 
+        if github_user_id is not None or github_username:
+            # The PR cursor may have advanced while this account was unlinked.
+            connection.execute(
+                """
+                UPDATE ticket_reviewers SET review_history_read = 0
+                WHERE user_id = ? AND ticket_id IN (SELECT ticket_id FROM tickets WHERE guild_id = ?)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM profiles WHERE guild_id = ? AND user_id = ?
+                            AND github_user_id IS ? AND github_username IS ? COLLATE NOCASE
+                    )
+                """,
+                (user_id, guild_id, guild_id, user_id, github_user_id, github_username),
+            )
+
         connection.execute(
             """
             INSERT INTO profiles (
@@ -2623,6 +2843,17 @@ class GitHubTicketsStore(SQLiteStore):
         ).fetchone()
         if row is None:
             raise RuntimeError("saved profile could not be loaded")
+        if github_user_id is not None or github_username:
+            # Claims made before linking belong to the first linked account.
+            connection.execute(
+                """
+                UPDATE ticket_reviewers SET github_id = ?, github_login = ?
+                WHERE user_id = ? AND github_id IS NULL
+                    AND (github_login IS NULL OR github_login = ? COLLATE NOCASE)
+                    AND ticket_id IN (SELECT ticket_id FROM tickets WHERE guild_id = ?)
+                """,
+                (github_user_id, github_username, user_id, github_username, guild_id),
+            )
         return _decode_profile(row), tuple(reclaimed_list)
 
     def _publish_profile_mutation(
@@ -2963,13 +3194,14 @@ class GitHubTicketsStore(SQLiteStore):
                     SELECT guild_id FROM tickets WHERE ticket_id = ?
                 ),
                 active_assignments AS (
-                    SELECT ticket.assignee_id AS user_id, COUNT(*) AS active_assignment_count
+                    SELECT reviewer.user_id AS user_id, COUNT(*) AS active_assignment_count
                     FROM tickets AS ticket
+                    JOIN ticket_reviewers AS reviewer USING (ticket_id)
                     JOIN target_ticket ON target_ticket.guild_id = ticket.guild_id
                     JOIN candidate_history_input AS candidate
-                        ON candidate.user_id = ticket.assignee_id
+                        ON candidate.user_id = reviewer.user_id
                     WHERE ticket.state = 'claimed'
-                    GROUP BY ticket.assignee_id
+                    GROUP BY reviewer.user_id
                 ),
                 recent_pings AS (
                     SELECT ping.target_user_id AS user_id, MAX(ping.sent_at) AS last_ping_at
@@ -3595,6 +3827,114 @@ class GitHubTicketsStore(SQLiteStore):
                 connection.rollback()
                 raise
 
+    @staticmethod
+    def _refresh_reviewers(
+        connection: sqlite3.Connection, ticket_id: int, now: datetime
+    ) -> None:
+        connection.execute(
+            """
+            UPDATE tickets SET projection_sync_at = ?, transition_version = transition_version + 1
+            WHERE ticket_id = ?
+            """,
+            (_serialize_datetime(now), ticket_id),
+        )
+
+    async def set_conflict_merge(self, ticket_id: int, merged_at: datetime | None) -> None:
+        def save() -> None:
+            with self._db.connection() as connection, connection:
+                connection.execute(
+                    "UPDATE tickets SET conflict_merge_at = ? WHERE ticket_id = ? AND state = 'claimed'",
+                    (_serialize_optional_datetime(merged_at), ticket_id),
+                )
+
+        async with self._lock:
+            await finish_thread(save)
+
+    @staticmethod
+    def _reviewer_profile(
+        connection: sqlite3.Connection, guild_id: int, user_id: int, expected: GitHubUser | None
+    ) -> sqlite3.Row | None:
+        row = connection.execute(
+            "SELECT github_user_id, github_username FROM profiles WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        ).fetchone()
+        if row is None or expected is None:
+            return row
+        if row["github_user_id"] is not None:
+            return row if row["github_user_id"] == expected.user_id else None
+        return row if (row["github_username"] or "").casefold() == expected.login.casefold() else None
+
+    async def sync_review_requests(
+        self, ticket_id: int, requests: Sequence[RequestedReviewer], now: datetime
+    ) -> Ticket | None:
+        async with self._lock:
+            return await finish_thread(self._sync_review_requests_sync, ticket_id, requests, now)
+
+    def _sync_review_requests_sync(
+        self, ticket_id: int, requests: Sequence[RequestedReviewer], now: datetime
+    ) -> Ticket | None:
+        with self._db.connection() as connection, connection:
+            # Compare persisted rows, including requests hidden by a cleared
+            # profile. Steady-state polls need no write transaction.
+            existing = {
+                row["user_id"]: RequestedReviewer(
+                    row["user_id"], _deserialize_datetime(row["requested_at"]),
+                    row["github_login"], row["github_id"],
+                )
+                for row in connection.execute(
+                    """
+                    SELECT user_id, requested_at, github_id, github_login
+                    FROM ticket_review_requests WHERE ticket_id = ?
+                    """,
+                    (ticket_id,),
+                )
+            }
+            incoming = {r.user_id: r for r in requests}
+            if existing == incoming:
+                return None
+            connection.execute("BEGIN IMMEDIATE")
+            ticket = connection.execute(
+                "SELECT * FROM tickets WHERE ticket_id = ? AND state IN ('open', 'claimed')",
+                (ticket_id,),
+            ).fetchone()
+            if ticket is None:
+                return None
+            # A Discord action may have completed while GitHub was responding
+            blocked = {
+                row[0] for row in connection.execute(
+                    """
+                    SELECT user_id FROM ticket_reviewers WHERE ticket_id = ?
+                    UNION SELECT user_id FROM ticket_exclusions
+                    WHERE ticket_id = ? AND reason IN ('declined', 'unassigned')
+                    """,
+                    (ticket_id, ticket_id),
+                )
+            }
+            desired = {
+                uid: r for uid, r in incoming.items()
+                if uid not in blocked and self._reviewer_profile(
+                    connection, ticket["guild_id"], uid, GitHubUser(r.github_user_id, r.github_username)
+                ) is not None
+            }
+            if desired == existing:
+                return None
+            connection.execute("DELETE FROM ticket_review_requests WHERE ticket_id = ?", (ticket_id,))
+            connection.executemany(
+                """
+                INSERT INTO ticket_review_requests (ticket_id, user_id, requested_at, github_id, github_login)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    (ticket_id, uid, _serialize_datetime(r.requested_at), r.github_user_id, r.github_username)
+                    for uid, r in desired.items()
+                ),
+            )
+            self._refresh_reviewers(connection, ticket_id, now)
+            row = connection.execute(
+                "SELECT * FROM tickets WHERE ticket_id = ?", (ticket_id,)
+            ).fetchone()
+            return _decode_ticket(connection, row)
+
     def _update_review_progress_sync(
         self,
         ticket_id: int,
@@ -3605,16 +3945,13 @@ class GitHubTicketsStore(SQLiteStore):
     ) -> Ticket | None:
         with self._db.connection() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
-            # updated_at stays put because assignment sync compares it with GitHub events
             cursor = connection.execute(
                 """
-                UPDATE tickets
+                UPDATE ticket_reviewers
                 SET review_status = ?, review_status_at = ?, review_event_id = ?,
-                    commits_pushed_at = ?, review_history_read = ?,
-                    rereview_ping_pending = ?, conflict_merge_at = ?,
-                    projection_sync_at = CASE WHEN ? THEN ? ELSE projection_sync_at END,
-                    transition_version = transition_version + ?
-                WHERE ticket_id = ? AND state = 'claimed' AND assignee_id = ?
+                    commits_pushed_at = ?, review_history_read = ?, rereview_ping_pending = ?,
+                    silent_head_sha = ?
+                WHERE ticket_id = ? AND user_id = ?
                 """,
                 (
                     progress.status.value,
@@ -3623,16 +3960,15 @@ class GitHubTicketsStore(SQLiteStore):
                     _serialize_optional_datetime(progress.commits_pushed_at),
                     int(progress.history_read),
                     int(progress.rereview_ping_pending),
-                    _serialize_optional_datetime(progress.conflict_merge_at),
-                    int(refresh_message),
-                    _serialize_datetime(updated_at),
-                    int(refresh_message),
+                    progress.silent_head_sha,
                     ticket_id,
                     assignee_id,
                 ),
             )
             if cursor.rowcount == 0:
                 return None
+            if refresh_message:
+                self._refresh_reviewers(connection, ticket_id, updated_at)
             row = connection.execute(
                 "SELECT * FROM tickets WHERE ticket_id = ?", (ticket_id,)
             ).fetchone()
@@ -3759,6 +4095,22 @@ class GitHubTicketsStore(SQLiteStore):
             ).fetchall()
             return tuple(_decode_ticket(connection, row) for row in rows)
 
+    @staticmethod
+    def _take_request(
+        connection: sqlite3.Connection, ticket: sqlite3.Row, user_id: int
+    ) -> bool:
+        """Consume the row, counting only a request for the current link."""
+        key = (ticket["ticket_id"], user_id)
+        linked = connection.execute(
+            f"""
+            SELECT 1 FROM ticket_review_requests r JOIN {_REVIEWER_PROFILE}
+            WHERE r.ticket_id = ? AND r.user_id = ?
+            """,
+            (ticket["guild_id"], *key),
+        ).fetchone()
+        connection.execute("DELETE FROM ticket_review_requests WHERE ticket_id = ? AND user_id = ?", key)
+        return linked is not None
+
     def _claim_sync(
         self,
         ticket_id: int,
@@ -3767,19 +4119,23 @@ class GitHubTicketsStore(SQLiteStore):
         updated_at: datetime,
         *,
         queue_github_assign: bool = False,
+        request_review: bool = False,
         respect_exclusions: bool = False,
+        github_user: GitHubUser | None = None,
     ) -> bool:
         with self._db.connection() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 """
-                SELECT guild_id, repository_id, pr_number, repository_full_name
-                FROM tickets
-                WHERE ticket_id = ? AND state = 'open'
+                SELECT * FROM tickets
+                WHERE ticket_id = ? AND state IN ('open', 'claimed')
                 """,
                 (ticket_id,),
             ).fetchone()
             if row is None:
+                return False
+            profile = self._reviewer_profile(connection, row["guild_id"], assignee_id, github_user)
+            if github_user is not None and profile is None:
                 return False
             if respect_exclusions:
                 excluded = connection.execute(
@@ -3791,32 +4147,34 @@ class GitHubTicketsStore(SQLiteStore):
                 ).fetchone()
                 if excluded is not None:
                     return False
-            cursor = connection.execute(
-                f"""
-                UPDATE tickets
-                SET state = 'claimed', assignee_id = ?, current_target_id = NULL,
-                    review_status_at = ?, {_RESET_REVIEW_PROGRESS},
-                    github_direct_target_id = NULL,
-                    protection_until = ?, next_action = NULL, next_action_at = NULL,
-                    pending_target_id = NULL, pending_presence_tier = NULL,
-                    pending_ping_automatic = NULL,
-                    pending_ping_reserved_at = NULL,
-                    pending_response_deadline = NULL,
-                    updated_at = ?, projection_sync_at = ?,
-                    transition_version = transition_version + 1
-                WHERE ticket_id = ? AND state = 'open'
+            now = _serialize_datetime(updated_at)
+            added = connection.execute(
+                """
+                INSERT INTO ticket_reviewers (
+                    ticket_id, user_id, assigned_at, review_status_at, github_id, github_login
+                ) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (ticket_id, user_id) DO NOTHING
                 """,
-                (
-                    assignee_id,
-                    _serialize_datetime(updated_at),
-                    _serialize_datetime(protection_until),
-                    _serialize_datetime(updated_at),
-                    _serialize_datetime(updated_at),
-                    ticket_id,
-                ),
+                (ticket_id, assignee_id, now, now,
+                 github_user.user_id if github_user else profile["github_user_id"] if profile else None,
+                 profile["github_username"] if profile else None),
             )
-            if cursor.rowcount == 0:
-                return False
+            if not added.rowcount:
+                return True
+            requested = self._take_request(connection, row, assignee_id)
+            if row["state"] == "open":
+                connection.execute(
+                    """
+                    UPDATE tickets
+                    SET state = 'claimed', current_target_id = NULL, github_direct_target_id = NULL,
+                        protection_until = ?, next_action = NULL, next_action_at = NULL,
+                        pending_target_id = NULL, pending_presence_tier = NULL,
+                        pending_ping_automatic = NULL, pending_ping_reserved_at = NULL,
+                        pending_response_deadline = NULL, updated_at = ?
+                    WHERE ticket_id = ?
+                    """,
+                    (_serialize_datetime(protection_until), now, ticket_id),
+                )
+            self._refresh_reviewers(connection, ticket_id, updated_at)
             if queue_github_assign:
                 self._enqueue_assignee_outbox_with_conn(
                     connection,
@@ -3824,6 +4182,10 @@ class GitHubTicketsStore(SQLiteStore):
                     assignee_id,
                     GitHubOutboxOperation.ADD_ASSIGNEE,
                     updated_at,
+                )
+            if request_review and not requested:
+                self._enqueue_assignee_outbox_with_conn(
+                    connection, row, assignee_id, GitHubOutboxOperation.REQUEST_REVIEWER, updated_at
                 )
             return True
 
@@ -3840,8 +4202,7 @@ class GitHubTicketsStore(SQLiteStore):
             try:
                 row = connection.execute(
                     """
-                    SELECT state, current_target_id, pending_target_id,
-                        direct_target_id, github_direct_target_id, next_action
+                    SELECT *
                     FROM tickets WHERE ticket_id = ?
                     """,
                     (ticket_id,),
@@ -3863,6 +4224,15 @@ class GitHubTicketsStore(SQLiteStore):
                 if inserted == 0:
                     connection.rollback()
                     return False
+                removed = self._take_request(connection, row, user_id)
+                if removed:
+                    self._enqueue_assignee_outbox_with_conn(
+                        connection, row, user_id, GitHubOutboxOperation.REMOVE_REVIEW_REQUEST, updated_at
+                    )
+                    connection.execute(
+                        "UPDATE tickets SET projection_sync_at = ? WHERE ticket_id = ?",
+                        (_serialize_datetime(updated_at), ticket_id),
+                    )
                 is_scheduled_direct = (
                     row["next_action"] == NextAction.DIRECT_PING.value
                     and user_id in (row["direct_target_id"], row["github_direct_target_id"])
@@ -3920,74 +4290,80 @@ class GitHubTicketsStore(SQLiteStore):
     def _unassign_sync(
         self,
         ticket_id: int,
+        user_id: int,
         schedule: tuple[datetime, NextAction | None, datetime | None, datetime],
         queue_github_unassign: bool = False,
     ) -> int | None:
         protection_until, next_action, next_action_at, updated_at = schedule
-        with self._db.connection() as connection:
+        with self._db.connection() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
-            try:
-                row = connection.execute(
-                    """
-                    SELECT guild_id, assignee_id, repository_id, pr_number,
-                           repository_full_name
-                    FROM tickets
-                    WHERE ticket_id = ? AND state = 'claimed'
-                    """,
-                    (ticket_id,),
-                ).fetchone()
-                if row is None or row["assignee_id"] is None:
-                    connection.rollback()
+            row = connection.execute(
+                "SELECT * FROM tickets WHERE ticket_id = ? AND state IN ('open', 'claimed')",
+                (ticket_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            if queue_github_unassign:
+                ticket = _decode_ticket(connection, row)
+                member = ticket.reviewer(user_id) or ticket.request(user_id)
+                if member is None:
                     return None
-                assignee_id = int(row["assignee_id"])
+                queue_github_unassign = bool(member.github_username)
+            assigned = connection.execute(
+                "DELETE FROM ticket_reviewers WHERE ticket_id = ? AND user_id = ?",
+                (ticket_id, user_id),
+            ).rowcount
+            if not assigned and not connection.execute(
+                "DELETE FROM ticket_review_requests WHERE ticket_id = ? AND user_id = ?",
+                (ticket_id, user_id),
+            ).rowcount:
+                return None
+            now = _serialize_datetime(updated_at)
+            connection.execute(
+                """
+                INSERT INTO ticket_exclusions (ticket_id, user_id, reason, created_at)
+                VALUES (?, ?, 'unassigned', ?)
+                ON CONFLICT (ticket_id, user_id) DO UPDATE
+                SET reason = excluded.reason, created_at = excluded.created_at
+                WHERE ticket_exclusions.reason = 'timed_out'
+                """,
+                (ticket_id, user_id, now),
+            )
+            if assigned:
+                # Both writes belong to this assignment, even after a profile change.
                 connection.execute(
                     """
-                    INSERT INTO ticket_exclusions (
-                        ticket_id, user_id, reason, created_at
-                    ) VALUES (?, ?, 'unassigned', ?)
-                    ON CONFLICT (ticket_id, user_id) DO UPDATE
-                    SET reason = excluded.reason, created_at = excluded.created_at
-                    WHERE ticket_exclusions.reason = 'timed_out'
+                    DELETE FROM github_outbox
+                    WHERE guild_id = ? AND repository_id = ? AND pr_number = ?
+                        AND actor_user_id = ? AND operation IN ('add_assignee', 'request_reviewer')
                     """,
-                    (ticket_id, assignee_id, _serialize_datetime(updated_at)),
+                    (row["guild_id"], row["repository_id"], row["pr_number"], user_id),
                 )
                 connection.execute(
-                    f"""
+                    """
                     UPDATE tickets
-                    SET state = 'open', assignee_id = NULL, current_target_id = NULL,
-                        review_status_at = ?, {_RESET_REVIEW_PROGRESS},
-                        protection_until = ?, next_action = ?, next_action_at = ?,
-                        pending_target_id = NULL, pending_presence_tier = NULL,
-                        pending_ping_automatic = NULL,
-                        pending_ping_reserved_at = NULL,
-                        pending_response_deadline = NULL,
-                        updated_at = ?, projection_sync_at = ?,
-                        transition_version = transition_version + 1
-                    WHERE ticket_id = ? AND state = 'claimed'
+                    SET state = 'open', review_status_at = ?, conflict_merge_at = NULL,
+                        protection_until = ?, next_action = ?, next_action_at = ?, updated_at = ?
+                    WHERE ticket_id = ? AND NOT EXISTS (
+                        SELECT 1 FROM ticket_reviewers WHERE ticket_id = tickets.ticket_id
+                    )
                     """,
                     (
-                        _serialize_datetime(updated_at),
-                        _serialize_datetime(protection_until),
+                        now, _serialize_datetime(protection_until),
                         next_action.value if next_action is not None else None,
-                        _serialize_optional_datetime(next_action_at),
-                        _serialize_datetime(updated_at),
-                        _serialize_datetime(updated_at),
-                        ticket_id,
+                        _serialize_optional_datetime(next_action_at), now, ticket_id,
                     ),
                 )
-                if queue_github_unassign:
+            self._refresh_reviewers(connection, ticket_id, updated_at)
+            if queue_github_unassign:
+                for operation in (
+                    GitHubOutboxOperation.REMOVE_ASSIGNEE,
+                    GitHubOutboxOperation.REMOVE_REVIEW_REQUEST,
+                ):
                     self._enqueue_assignee_outbox_with_conn(
-                        connection,
-                        row,
-                        assignee_id,
-                        GitHubOutboxOperation.REMOVE_ASSIGNEE,
-                        updated_at,
+                        connection, row, user_id, operation, updated_at
                     )
-                connection.commit()
-                return assignee_id
-            except Exception:
-                connection.rollback()
-                raise
+            return user_id
 
     @classmethod
     def _enqueue_assignee_outbox_with_conn(
@@ -4208,10 +4584,17 @@ class GitHubTicketsStore(SQLiteStore):
         )
 
     def _record_review_request_ping_sync(
-        self, ticket_id: int, user_id: int, sent_at: datetime
+        self, ticket_id: int, user_id: int, github_user: GitHubUser, sent_at: datetime
     ) -> None:
         timestamp = _serialize_datetime(sent_at)
         with self._db.connection() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT guild_id FROM tickets WHERE ticket_id = ? AND state IN ('open', 'claimed')",
+                (ticket_id,),
+            ).fetchone()
+            if row is None or self._reviewer_profile(connection, row["guild_id"], user_id, github_user) is None:
+                return
             connection.execute(
                 """
                 UPDATE tickets SET ping_count = ping_count + 1
@@ -4521,7 +4904,9 @@ class GitHubTicketsStore(SQLiteStore):
                 SELECT guild_id FROM tickets
                 WHERE author_id = ? OR direct_target_id = ?
                     OR current_target_id = ? OR pending_target_id = ?
-                    OR assignee_id = ?
+                    OR github_direct_target_id = ?
+                    OR ticket_id IN (SELECT ticket_id FROM ticket_reviewers WHERE user_id = ?)
+                    OR ticket_id IN (SELECT ticket_id FROM ticket_review_requests WHERE user_id = ?)
                 UNION
                 SELECT ticket.guild_id
                 FROM ticket_exclusions AS exclusion
@@ -4534,7 +4919,7 @@ class GitHubTicketsStore(SQLiteStore):
                 WHERE ping.target_user_id = ?
                 ORDER BY guild_id
                 """,
-                (user_id,) * 8,
+                (user_id,) * 10,
             ).fetchall()
         return tuple(int(row["guild_id"]) for row in rows)
 
@@ -4545,11 +4930,13 @@ class GitHubTicketsStore(SQLiteStore):
                 SELECT ticket_id FROM tickets
                 WHERE (author_id IS NULL OR author_id <> ?) AND (
                     direct_target_id = ? OR current_target_id = ?
-                    OR pending_target_id = ? OR assignee_id = ?
+                    OR pending_target_id = ? OR github_direct_target_id = ?
+                    OR ticket_id IN (SELECT ticket_id FROM ticket_reviewers WHERE user_id = ?)
+                    OR ticket_id IN (SELECT ticket_id FROM ticket_review_requests WHERE user_id = ?)
                 )
                 ORDER BY ticket_id
                 """,
-                (user_id, user_id, user_id, user_id, user_id),
+                (user_id,) * 7,
             ).fetchall()
         return tuple(int(row["ticket_id"]) for row in rows)
 
@@ -4576,27 +4963,25 @@ class GitHubTicketsStore(SQLiteStore):
                 affected_rows = connection.execute(
                     """
                     SELECT ticket_id, guild_id,
-                        CASE
-                            WHEN state = 'open'
-                                OR current_target_id = ?
-                                OR pending_target_id = ?
-                                OR assignee_id = ?
-                            THEN 1
-                            ELSE 0
-                        END AS reopen
+                        CASE WHEN state = 'open' AND (
+                            current_target_id = :uid OR pending_target_id = :uid
+                            OR direct_target_id = :uid OR github_direct_target_id = :uid
+                        ) THEN 1 WHEN state = 'claimed' AND NOT EXISTS (
+                            SELECT 1 FROM ticket_reviewers
+                            WHERE ticket_id = tickets.ticket_id AND user_id <> :uid
+                        ) THEN 1 ELSE 0 END AS reopen
                     FROM tickets
-                    WHERE (author_id IS NULL OR author_id <> ?)
+                    WHERE (author_id IS NULL OR author_id <> :uid)
                         AND state IN ('open', 'claimed')
                         AND (
-                            current_target_id = ?
-                            OR pending_target_id = ?
-                            OR assignee_id = ?
-                            OR direct_target_id = ?
-                            OR github_direct_target_id = ?
+                            current_target_id = :uid OR pending_target_id = :uid
+                            OR direct_target_id = :uid OR github_direct_target_id = :uid
+                            OR ticket_id IN (SELECT ticket_id FROM ticket_reviewers WHERE user_id = :uid)
+                            OR ticket_id IN (SELECT ticket_id FROM ticket_review_requests WHERE user_id = :uid)
                         )
                     ORDER BY ticket_id
                     """,
-                    (user_id,) * 9,
+                    {"uid": user_id},
                 ).fetchall()
                 affected_guild_ids = {
                     int(row["guild_id"])
@@ -4650,12 +5035,19 @@ class GitHubTicketsStore(SQLiteStore):
                         """
                         DELETE FROM github_outbox
                         WHERE guild_id = ?
-                          AND operation IN ('add_assignee', 'remove_assignee')
+                          AND operation IN ('add_assignee', 'remove_assignee',
+                                            'request_reviewer', 'remove_review_request')
                           AND payload = ? COLLATE NOCASE
                         """,
                         (int(profile_row["guild_id"]), login_payload),
                     )
+                for ticket in connection.execute("SELECT * FROM tickets WHERE author_id = ?", (user_id,)):
+                    self._queue_finish_cleanup_with_conn(
+                        connection, ticket, updated_at, queue_remove_label=False
+                    )
                 connection.execute("DELETE FROM tickets WHERE author_id = ?", (user_id,))
+                connection.execute("DELETE FROM ticket_reviewers WHERE user_id = ?", (user_id,))
+                connection.execute("DELETE FROM ticket_review_requests WHERE user_id = ?", (user_id,))
                 connection.execute("DELETE FROM profiles WHERE user_id = ?", (user_id,))
                 connection.execute(
                     "DELETE FROM github_org_invite_requests WHERE user_id = ?",
@@ -4667,13 +5059,12 @@ class GitHubTicketsStore(SQLiteStore):
                 for guild_id in sorted(affected_guild_ids):
                     deadline = serialized_deadlines[guild_id]
                     connection.execute(
-                        f"""
+                        """
                         UPDATE tickets
                         SET state = 'open',
                             direct_target_id = NULL,
                             github_direct_target_id = NULL,
                             current_target_id = NULL,
-                            assignee_id = NULL,
                             pending_target_id = NULL,
                             pending_presence_tier = NULL,
                             pending_ping_automatic = NULL,
@@ -4696,7 +5087,7 @@ class GitHubTicketsStore(SQLiteStore):
                                 WHEN state = 'claimed' THEN ?
                                 ELSE review_status_at
                             END,
-                            {_RESET_REVIEW_PROGRESS},
+                            conflict_merge_at = NULL,
                             transition_version = transition_version + 1
                         WHERE guild_id = ?
                             AND ticket_id IN (
@@ -4726,12 +5117,13 @@ class GitHubTicketsStore(SQLiteStore):
                             WHEN github_direct_target_id = ? THEN NULL
                             ELSE github_direct_target_id
                         END,
-                        updated_at = CASE WHEN state = 'claimed' THEN updated_at ELSE ? END,
+                        projection_sync_at = ?,
                         transition_version = transition_version + 1
-                    WHERE state IN ('open', 'claimed')
-                        AND (direct_target_id = ? OR github_direct_target_id = ?)
+                    WHERE ticket_id IN (
+                        SELECT ticket_id FROM redacted_user_affected_tickets WHERE reopen = 0
+                    )
                     """,
-                    (user_id, user_id, updated_timestamp, user_id, user_id),
+                    (user_id, user_id, updated_timestamp),
                 )
 
                 connection.execute(
@@ -4740,10 +5132,6 @@ class GitHubTicketsStore(SQLiteStore):
                     SET current_target_id = CASE
                             WHEN current_target_id = ? THEN NULL
                             ELSE current_target_id
-                        END,
-                        assignee_id = CASE
-                            WHEN assignee_id = ? THEN NULL
-                            ELSE assignee_id
                         END,
                         pending_target_id = CASE
                             WHEN pending_target_id = ? THEN NULL
@@ -4768,21 +5156,9 @@ class GitHubTicketsStore(SQLiteStore):
                         AND (
                             current_target_id = ?
                             OR pending_target_id = ?
-                            OR assignee_id = ?
                         )
                     """,
-                    (
-                        user_id,
-                        user_id,
-                        user_id,
-                        user_id,
-                        user_id,
-                        user_id,
-                        updated_timestamp,
-                        user_id,
-                        user_id,
-                        user_id,
-                    ),
+                    (user_id,) * 5 + (updated_timestamp, user_id, user_id),
                 )
                 connection.execute(
                     """
@@ -4931,7 +5307,8 @@ class GitHubTicketsStore(SQLiteStore):
             DELETE FROM github_outbox
             WHERE guild_id = ? AND repository_id = ? AND pr_number = ?
               AND operation IN (
-                  'add_label', 'request_teams', 'add_assignee', 'remove_assignee'
+                  'add_label', 'request_teams', 'add_assignee', 'remove_assignee',
+                  'request_reviewer', 'remove_review_request'
               )
             """,
             (guild_id, repository_id, pr_number),
@@ -5036,6 +5413,10 @@ class GitHubTicketsStore(SQLiteStore):
             notified_review_ids=notified_review_ids,
             initial_reviews_checked=bool(int(row["initial_reviews_checked"])),
             requested_reviewers=requested_reviewers,
+            replay_requested_ids=(
+                tuple(json.loads(row["replay_requested_ids"]))
+                if row["replay_requested_ids"] is not None else None
+            ),
         )
 
     def _save_pr_sync_state_sync(self, state: PullRequestSyncState, ticket_id: int) -> None:
@@ -5047,9 +5428,9 @@ class GitHubTicketsStore(SQLiteStore):
                     guild_id, repository_id, pr_number, pr_etag, timeline_etag,
                     timeline_page, last_timeline_at, last_event_ids,
                     observed_assignee_ids, last_head_sha, notified_review_ids,
-                    initial_reviews_checked, requested_reviewers, updated_at
+                    initial_reviews_checked, requested_reviewers, replay_requested_ids, updated_at
                 )
-                SELECT guild_id, repository_id, pr_number, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                SELECT guild_id, repository_id, pr_number, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 FROM tickets
                 WHERE ticket_id = ? AND state IN ('open', 'claimed')
                     AND guild_id = ? AND repository_id = ? AND pr_number = ?
@@ -5064,6 +5445,7 @@ class GitHubTicketsStore(SQLiteStore):
                     notified_review_ids = excluded.notified_review_ids,
                     initial_reviews_checked = excluded.initial_reviews_checked,
                     requested_reviewers = excluded.requested_reviewers,
+                    replay_requested_ids = excluded.replay_requested_ids,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -5084,6 +5466,7 @@ class GitHubTicketsStore(SQLiteStore):
                         [[int(uid), str(login)] for uid, login in state.requested_reviewers],
                         separators=(",", ":"),
                     ),
+                    json.dumps(state.replay_requested_ids) if state.replay_requested_ids is not None else None,
                     _serialize_datetime(state.updated_at),
                     ticket_id,
                     state.guild_id,
@@ -5124,6 +5507,8 @@ class GitHubTicketsStore(SQLiteStore):
             GitHubOutboxOperation.REMOVE_LABEL: GitHubOutboxOperation.ADD_LABEL,
             GitHubOutboxOperation.ADD_ASSIGNEE: GitHubOutboxOperation.REMOVE_ASSIGNEE,
             GitHubOutboxOperation.REMOVE_ASSIGNEE: GitHubOutboxOperation.ADD_ASSIGNEE,
+            GitHubOutboxOperation.REQUEST_REVIEWER: GitHubOutboxOperation.REMOVE_REVIEW_REQUEST,
+            GitHubOutboxOperation.REMOVE_REVIEW_REQUEST: GitHubOutboxOperation.REQUEST_REVIEWER,
         }
         opposing = opposite.get(operation)
         if opposing is not None:

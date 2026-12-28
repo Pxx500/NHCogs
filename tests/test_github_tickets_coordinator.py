@@ -373,6 +373,7 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
     async def test_rebuild_keeps_assignment_and_swaps_ids_before_deletion(self):
         ticket = await self.create_active()
         await self.coordinator.claim(ticket.ticket_id, self.actor(200))
+        await self.coordinator.claim(ticket.ticket_id, self.actor(201))
         claimed = await self.store.get_ticket(ticket.ticket_id)
         self.now += timedelta(minutes=5)
         self.projection.from_previous_bot = mock.AsyncMock(return_value=True)
@@ -478,7 +479,7 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.store.list_active_tickets(), ())
         self.assertEqual(self.projection.calls, [])
 
-    async def test_claim_permissions_and_first_claim_wins(self):
+    async def test_claim_permissions_and_concurrent_claims(self):
         await self.store.save_profile(
             guild_id=10,
             user_id=200,
@@ -508,20 +509,14 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertTrue(first.success)
-        self.assertFalse(second.success)
-        self.assertEqual(second.response, "This ticket has already been claimed")
+        self.assertTrue(second.success)
+        self.assertTrue((await self.coordinator.claim(ticket.ticket_id, self.actor(202))).success)
         claimed = await self.store.get_ticket(ticket.ticket_id)
-        self.assertEqual(claimed.assignee_id, 200)
+        self.assertEqual([r.user_id for r in claimed.assigned], [200, 202])
+        self.assertEqual(claimed.reviewer(200).github_username, "reviewer-login")
         self.assertEqual(
             self.projection.calls,
-            [
-                (
-                    "edit_ticket",
-                    ticket.ticket_id,
-                    models.TicketState.CLAIMED,
-                    "reviewer-login",
-                )
-            ],
+            [("edit_ticket", ticket.ticket_id, models.TicketState.CLAIMED, None)] * 2,
         )
 
     async def test_non_target_decline_is_silent_sql_only_and_idempotent(self):
@@ -540,6 +535,23 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
             [(300, models.ExclusionReason.DECLINED)],
         )
 
+    async def test_moderator_selection_rechecks_membership_and_permission(self):
+        ticket = await self.create_active()
+        for uid in (200, 201):
+            await self.coordinator.claim(ticket.ticket_id, self.actor(uid))
+        staff = self.actor(300, staff=True)
+        unassign = self.coordinator.unassign
+        choices = await unassign(ticket.ticket_id, staff)
+        self.assertEqual([r.user_id for r in choices.unassign_choices], [200, 201])
+        self.assertFalse((await unassign(ticket.ticket_id, self.actor(300), selected_id=201)).success)
+        self.assertTrue((await unassign(ticket.ticket_id, staff, selected_id=201)).success)
+        self.assertFalse((await unassign(ticket.ticket_id, staff, selected_id=201)).success)
+        current = await self.store.get_ticket(ticket.ticket_id)
+        self.assertEqual([r.user_id for r in current.assigned], [200])
+        self.assertIsNone(current.next_action)
+        self.assertTrue((await unassign(ticket.ticket_id, staff)).success)
+        self.assertIs((await self.store.get_ticket(ticket.ticket_id)).state, models.TicketState.OPEN)
+
     async def test_assignee_keeps_unassign_permission_after_role_loss(self):
         ticket = await self.create_active()
         await self.coordinator.claim(ticket.ticket_id, self.actor(200))
@@ -553,7 +565,7 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.success)
         reopened = await self.store.get_ticket(ticket.ticket_id)
         self.assertEqual(reopened.state, models.TicketState.OPEN)
-        self.assertIsNone(reopened.assignee_id)
+        self.assertFalse(reopened.assigned)
         self.assertEqual(reopened.next_action, models.NextAction.AUTOMATIC_PING)
         self.assertEqual(reopened.next_action_at, self.now.replace(second=10))
         self.assertEqual(
@@ -1566,7 +1578,7 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
 
         redacted = await self.store.get_ticket(ticket.ticket_id)
         self.assertEqual(redacted.state, models.TicketState.OPEN)
-        self.assertIsNone(redacted.assignee_id)
+        self.assertFalse(redacted.assigned)
 
     async def test_privacy_redaction_loads_current_guild_protection_after_creation(self):
         ticket = await self.create_active(
@@ -1641,8 +1653,12 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((direct.ping_count, direct.automatic_ping_count), (1, 0))
 
         automatic = await self.create_active()
+        await self.store.save_profile(
+            guild_id=10, user_id=20, github_user_id=5004, github_username="direct-reviewer",
+            automatic_pings=True, updated_at=self.now,
+        )
         scheduled = await self.coordinator.reconcile_github_direct_reviewer(
-            automatic.ticket_id, candidate_user_ids=(20,)
+            automatic.ticket_id, candidates={20: github_app_module.GitHubUser(5004, "direct-reviewer")}
         )
         self.assertTrue(scheduled.success)
         self.now = (await self.store.get_ticket(automatic.ticket_id)).next_action_at

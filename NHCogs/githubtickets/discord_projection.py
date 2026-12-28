@@ -10,12 +10,13 @@ import discord
 
 from ..discord_admission import DeletionReason, Priority, for_bot
 from ..storage import finish_worker
-from .models import Ticket
+from .models import ReviewProgress, Ticket
 from .presentation import (
     UNKNOWN_AUTHOR,
     TicketStatus,
     automatic_review_notification,
     direct_review_notification,
+    requested_status,
     thread_name,
     ticket_embed,
     ticket_status,
@@ -24,10 +25,6 @@ from .projection import ProjectionNotFound, ProjectionUnavailable
 
 RECOVERY_LOOKBACK = timedelta(seconds=5)
 HISTORY_PAGE_SIZE = 100
-
-
-def _reviewer_mention(ticket: Ticket) -> str | None:
-    return f"<@{ticket.assignee_id}>" if ticket.assignee_id is not None else None
 
 
 def _author_mention(ticket: Ticket) -> str:
@@ -40,13 +37,18 @@ def _author_mention(ticket: Ticket) -> str:
     return UNKNOWN_AUTHOR
 
 
-def ticket_status_of(ticket: Ticket) -> TicketStatus:
+def ticket_status_of(ticket: Ticket, *, viewer_id: int | None = None, author: bool = False) -> TicketStatus:
+    reviewer = ticket.reviewer(viewer_id) if viewer_id is not None and not author else None
+    request = ticket.request(viewer_id) if viewer_id is not None and not author else None
+    if request:
+        return requested_status(request.requested_at, has_conflicts=ticket.has_conflicts)
+    reviewer = reviewer or ticket.overall_reviewer
     return ticket_status(
         author_mention=_author_mention(ticket),
-        reviewer_mention=_reviewer_mention(ticket),
-        progress=ticket.review_progress,
-        since=ticket.status_since,
-        has_conflicts=ticket.has_conflicts,
+        reviewer_mention=f"<@{reviewer.user_id}>" if reviewer else None,
+        progress=reviewer.progress if reviewer else ReviewProgress(),
+        since=(reviewer.progress.since or reviewer.assigned_at) if reviewer else ticket.status_since,
+        has_conflicts=viewer_id is not None and ticket.has_conflicts,
     )
 
 
@@ -63,11 +65,9 @@ class DiscordTicketProjection:
     async def send_ticket(
         self,
         ticket: Ticket,
-        *,
-        reviewer_github: str | None = None,
     ) -> int:
         channel = self._cached_channel(ticket.channel_id)
-        embed = self._ticket_embed(ticket, reviewer_github=reviewer_github)
+        embed = self._ticket_embed(ticket)
         view = self._ticket_view(ticket)
 
         async def publish():
@@ -159,8 +159,6 @@ class DiscordTicketProjection:
     async def edit_ticket(
         self,
         ticket: Ticket,
-        *,
-        reviewer_github: str | None = None,
     ) -> None:
         if ticket.message_id is None:
             raise ProjectionNotFound
@@ -169,7 +167,7 @@ class DiscordTicketProjection:
         if not callable(get_partial_message):
             raise ProjectionUnavailable("Discord channel cannot create partial messages")
         message = get_partial_message(ticket.message_id)
-        embed = self._ticket_embed(ticket, reviewer_github=reviewer_github)
+        embed = self._ticket_embed(ticket)
         view = self._ticket_view(ticket)
 
         async def publish():
@@ -242,7 +240,7 @@ class DiscordTicketProjection:
     async def send_thread_activity_ping(
         self,
         thread_id: int,
-        target_user_id: int | None,
+        target_user_id: int | tuple[int, ...] | None,
         content: str,
     ) -> None:
         """Post in the thread, pinging only the given user if there is one."""
@@ -250,9 +248,10 @@ class DiscordTicketProjection:
         if not callable(partial_messageable):
             raise ProjectionUnavailable("Discord partial messageable is unavailable")
         thread = partial_messageable(thread_id)
+        targets = (target_user_id,) if isinstance(target_user_id, int) else target_user_id
         allowed_mentions = discord.AllowedMentions(
             everyone=False,
-            users=[discord.Object(id=target_user_id)] if target_user_id is not None else False,
+            users=[discord.Object(id=uid) for uid in targets] if targets else False,
             roles=False,
             replied_user=False,
         )
@@ -393,11 +392,8 @@ class DiscordTicketProjection:
     @staticmethod
     def _ticket_embed(
         ticket: Ticket,
-        *,
-        reviewer_github: str | None = None,
     ) -> discord.Embed:
         teams = (ticket.team_display,) if ticket.team_display else ()
-        reviewer_mention = _reviewer_mention(ticket)
         author_mention = _author_mention(ticket)
         spec = ticket_embed(
             title=ticket.pr_title,
@@ -406,8 +402,9 @@ class DiscordTicketProjection:
             repository_full_name=ticket.repository_full_name,
             pr_number=ticket.pr_number,
             teams=teams,
-            reviewer_mention=reviewer_mention,
-            reviewer_github=reviewer_github,
+            assigned=ticket.assigned,
+            review_requests=ticket.review_requests,
+            has_conflicts=ticket.has_conflicts,
             status=ticket_status_of(ticket),
         )
         embed = discord.Embed(

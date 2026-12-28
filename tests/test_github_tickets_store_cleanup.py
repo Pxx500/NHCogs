@@ -207,7 +207,7 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cleanup.team_ids, ())
         self.assertIsNone(cleanup.direct_target_id)
         self.assertIsNone(cleanup.current_target_id)
-        self.assertIsNone(cleanup.assignee_id)
+        self.assertFalse(cleanup.assigned)
         self.assertEqual(cleanup.ping_count, 0)
         self.assertEqual(cleanup.message_id, ticket.message_id)
         self.assertEqual(cleanup.thread_id, ticket.thread_id)
@@ -384,7 +384,7 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
         preserved = await self.store.get_ticket(ticket.ticket_id)
         self.assertEqual(preserved.updated_at, self.now)
         self.assertEqual(preserved.state, models.TicketState.CLAIMED)
-        self.assertEqual(preserved.assignee_id, assignee_id)
+        self.assertEqual([r.user_id for r in preserved.assigned], [assignee_id])
         self.assertIsNone(preserved.direct_target_id)
 
     async def test_user_redaction_requires_every_affected_guild_deadline_before_mutation(self):
@@ -399,4 +399,4 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
 
         unchanged = await self.store.get_ticket(assigned.ticket_id)
         self.assertEqual(unchanged.state, models.TicketState.CLAIMED)
-        self.assertEqual(unchanged.assignee_id, user_id)
+        self.assertEqual([r.user_id for r in unchanged.assigned], [user_id])

@@ -211,6 +211,20 @@ class StatefulGitHubClient:
         self.calls.append(("request_teams", tuple(slugs)))
         self._pop_error("request_teams")
 
+    async def has_reviewed(self, owner, repo, number, login):
+        return any(
+            e.kind == "reviewed" and e.actor and e.actor.login == login for e in self.timeline
+        )
+
+    async def set_review_request(self, owner, repo, number, login, *, requested):
+        operation = "request_reviewer" if requested else "remove_review_request"
+        self.calls.append((operation, login))
+        self._pop_error(operation)
+        users = [u for u in self.snapshot.requested_reviewers if u.login != login]
+        if requested:
+            users.append(self._gh.GitHubUser(801 if login == "DevA" else 802, login))
+        self.bump_pr(requested_reviewers=tuple(users))
+
     async def add_assignee(self, owner, repo, number, login):
         del owner, repo, number
         self.calls.append(("add_assignee", login))
@@ -440,7 +454,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     still = await store.get_ticket(ticket.ticket_id)
                     assert still is not None
                     self.assertEqual(still.state, mods.models.TicketState.CLAIMED)
-                    self.assertEqual(still.assignee_id, 101)
+                    self.assertEqual([r.user_id for r in still.assigned], [101])
 
                     # Case 2: Once DevA IS observed on GitHub and later removed, Discord DOES unassign.
                     client.bump_pr(assignees=(gh.GitHubUser(801, "DevA"),))
@@ -451,7 +465,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     reopened = await store.get_ticket(ticket.ticket_id)
                     assert reopened is not None
                     self.assertEqual(reopened.state, mods.models.TicketState.OPEN)
-                    self.assertIsNone(reopened.assignee_id)
+                    self.assertFalse(reopened.assigned)
                 finally:
                     store.close()
 
@@ -498,7 +512,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     updated = await store.get_ticket(ticket.ticket_id)
                     assert updated is not None
                     self.assertEqual(updated.state, mods.models.TicketState.CLAIMED)
-                    self.assertEqual(updated.assignee_id, 102)
+                    self.assertEqual([r.user_id for r in updated.assigned], [102])
                 finally:
                     store.close()
 
@@ -888,7 +902,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     await sync.poll_active_tickets_once()
                     claimed = await store.get_ticket(ticket2.ticket_id)
                     assert claimed is not None
-                    self.assertEqual(claimed.assignee_id, 102)
+                    self.assertEqual([r.user_id for r in claimed.assigned], [102])
 
                     # Medium 3: team removed -> re-requested -> member reviews (dropped from requested_teams) -> KEPT!
                     client.bump_pr(requested_teams=())
@@ -977,7 +991,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     await sync.poll_active_tickets_once()
                     claimed = await store.get_ticket(ticket.ticket_id)
                     assert claimed is not None
-                    self.assertEqual(claimed.assignee_id, 102)
+                    self.assertEqual([r.user_id for r in claimed.assigned], [102])
 
                     # #3: Outbox skips rows deleted by finish cleanup mid-batch.
                     item = await store.enqueue_outbox(
@@ -1002,7 +1016,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     mods, Path(tmp), now
                 )
                 try:
-                    # #10: Earlier approval (+5s) beats later assignment (+10s) in same poll.
+                    # The early approval claims the ticket and the later assignee joins it
                     client.bump_pr(labels=("Discord Ticket",))
                     await sync.poll_labeled_pull_requests_once()
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
@@ -1026,7 +1040,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                         )
                     )
                     await sync.poll_active_tickets_once()
-                    self.assertEqual((await store.get_ticket(ticket.ticket_id)).assignee_id, 101)
+                    self.assertEqual([r.user_id for r in (await store.get_ticket(ticket.ticket_id)).assigned], [101, 102])
 
                     # #5 + #15: Atomic claim outbox tracks actor_user_id and redacts even after profile clear.
                     await store.delete_profile(1, 101)
@@ -1460,7 +1474,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
                     assert ticket is not None
                     self.assertEqual(ticket.state, mods.models.TicketState.CLAIMED)
-                    self.assertEqual(ticket.assignee_id, 101)
+                    self.assertEqual([r.user_id for r in ticket.assigned], [101])
                     self.assertEqual(pings, [])
 
                     await sync.drain_outbox_once()
@@ -1487,7 +1501,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     after_unassign = await store.get_ticket(ticket.ticket_id)
                     assert after_unassign is not None
                     self.assertEqual(after_unassign.state, mods.models.TicketState.OPEN)
-                    self.assertIsNone(after_unassign.assignee_id)
+                    self.assertFalse(after_unassign.assigned)
                 finally:
                     store.close()
 
@@ -1538,7 +1552,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     claimed = await store.get_ticket(ticket.ticket_id)
                     assert claimed is not None
                     self.assertEqual(claimed.state, mods.models.TicketState.CLAIMED)
-                    self.assertEqual(claimed.assignee_id, 102)
+                    self.assertEqual([r.user_id for r in claimed.assigned], [102])
                 finally:
                     store.close()
 
@@ -1580,7 +1594,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
                     assert ticket is not None
                     self.assertEqual(ticket.state, mods.models.TicketState.OPEN)
-                    self.assertIsNone(ticket.assignee_id)
+                    self.assertFalse(ticket.assigned)
                 finally:
                     store.close()
 
@@ -1618,7 +1632,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
                     assert ticket is not None
                     self.assertEqual(ticket.state, mods.models.TicketState.CLAIMED)
-                    self.assertEqual(ticket.assignee_id, 102)
+                    self.assertEqual([r.user_id for r in ticket.assigned], [102])
                 finally:
                     store.close()
 
@@ -1658,7 +1672,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     ticket = await store.get_ticket(ticket.ticket_id)
                     assert ticket is not None
                     self.assertEqual(ticket.state, mods.models.TicketState.CLAIMED)
-                    self.assertEqual(ticket.assignee_id, 101)
+                    self.assertEqual([r.user_id for r in ticket.assigned], [101])
                 finally:
                     store.close()
 
@@ -1699,7 +1713,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
                     assert ticket is not None
                     await sync.poll_active_tickets_once()
-                    self.assertEqual((await store.get_ticket(ticket.ticket_id)).assignee_id, 101)
+                    self.assertEqual([r.user_id for r in (await store.get_ticket(ticket.ticket_id)).assigned], [101])
 
                     fail_ping["fail"] = False
                     await coordinator.unassign(ticket.ticket_id, mods.coordinator.TicketActor(101, True, False))
@@ -1762,7 +1776,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     clock[0] += timedelta(seconds=4)
                     await sync.poll_active_tickets_once()
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
-                    self.assertEqual(ticket.assignee_id, 102)
+                    self.assertEqual([r.user_id for r in ticket.assigned], [102])
                     state = await store.get_pr_sync_state(1, 77, 99)
                     self.assertEqual(state.pr_etag, client.snapshot.etag)
                     self.assertEqual(state.observed_assignee_ids, ())
@@ -1793,7 +1807,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                         client.bump_pr(assignees=(a,), updated_at=clock[0])
                         await sync.poll_active_tickets_once()
                         ticket = await store.get_active_ticket_by_pr(1, 77, 99)
-                        self.assertEqual(ticket.assignee_id, 102)
+                        self.assertEqual([r.user_id for r in ticket.assigned], [101, 102])
                         await sync.drain_outbox_once()
                         self.assertEqual(client.calls.count(("add_assignee", "DevB")), 1)
                     finally:
@@ -1833,7 +1847,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     await sync.poll_labeled_pull_requests_once()
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
                     assert ticket is not None
-                    self.assertEqual(ticket.assignee_id, 102)
+                    self.assertEqual([r.user_id for r in ticket.assigned], [102])
                     await sync.drain_outbox_once()
                     self.assertNotIn(("add_assignee", "DevA"), client.calls)
                     self.assertEqual((ticket.pr_title, ticket.team_ids), ("Revised title", (51,)))
@@ -1940,7 +1954,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                         with mock.patch.object(client, "get_pull_request", side_effect=[initial, result]):
                             await sync.poll_labeled_pull_requests_once()
                         ticket = await store.get_active_ticket_by_pr(1, 77, 99)
-                        self.assertIsNone(ticket.assignee_id)
+                        self.assertFalse(ticket.assigned)
                         self.assertIsNone(ticket.next_action)
                         state = await store.get_pr_sync_state(1, 77, 99)
                         self.assertFalse(state.initial_reviews_checked)
@@ -1953,7 +1967,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
 
                         client.bump_pr(assignees=())
                         self.assertTrue(await sync.poll_active_tickets_once())
-                        self.assertEqual((await store.get_ticket(ticket.ticket_id)).assignee_id, 102)
+                        self.assertEqual([r.user_id for r in (await store.get_ticket(ticket.ticket_id)).assigned], [102])
                         state = await store.get_pr_sync_state(1, 77, 99)
                         self.assertTrue(state.initial_reviews_checked)
                         self.assertEqual(state.timeline_page, 2 if refresh == 200 else 1)
@@ -1998,7 +2012,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.gather(disc_task, active_task)
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
                     assert ticket is not None
-                    self.assertEqual(ticket.assignee_id, 101)
+                    self.assertEqual([r.user_id for r in ticket.assigned], [101])
                 finally:
                     store.close()
 
@@ -2033,7 +2047,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     await sync.poll_active_tickets_once()
                     self.assertEqual((await store.get_ticket(ticket.ticket_id)).state, mods.models.TicketState.OPEN)
                     await sync.poll_active_tickets_once()
-                    self.assertEqual((await store.get_ticket(ticket.ticket_id)).assignee_id, 101)
+                    self.assertEqual([r.user_id for r in (await store.get_ticket(ticket.ticket_id)).assigned], [101])
                 finally:
                     store.close()
 
@@ -2073,7 +2087,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 gh = mods.github_app
                 same_ts = now - timedelta(days=2)
                 dummy_ticket = SimpleNamespace(
-                    created_at=now,
+                    assigned=(), review_requests=(), created_at=now,
                     github_author_id=803,
                     github_author_login="AuthorDev",
                 )
@@ -2093,7 +2107,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     dummy_ticket, snapshot=None, timeline_events=rev_first,
                     seen_event_ids=set(), include_pre_creation_reviews=True,
                 )
-                self.assertEqual([c[0].login for c in cand1], ["DevA"])
+                self.assertEqual([c.user.login for c in cand1], ["DevA"])
                 self.assertEqual(cand2, ())
 
     async def test_requested_reviewers_schedule_direct_ping_on_discovery_and_active_sync(self):
@@ -2219,7 +2233,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
                     assert ticket is not None
                     self.assertEqual(ticket.state, mods.models.TicketState.CLAIMED)
-                    self.assertEqual(ticket.assignee_id, 102)
+                    self.assertEqual([r.user_id for r in ticket.assigned], [102])
                     self.assertIsNone(ticket.github_direct_target_id)
                     self.assertIsNone(ticket.next_action)
                 finally:

@@ -60,8 +60,8 @@ from .github_relay import (
     load_relay_settings,
 )
 from .github_sync import GitHubSyncService
-from .models import PresenceTier, ReviewTeam, Ticket, TicketState
-from .my_tickets import group_my_tickets
+from .models import PresenceTier, Profile, ReviewTeam, Ticket, TicketState
+from .my_tickets import group_my_tickets, is_author
 from .routing import CandidateFacts
 from .scheduler import DeadlineScheduler
 from .store import GitHubTicketsStore
@@ -78,13 +78,13 @@ class _OnboardingBackfillRun:
     started: bool = False
 
 
-def _my_ticket_entry(ticket: Ticket) -> str:
+def _my_ticket_entry(ticket: Ticket, viewer_id: int, profile: Profile | None) -> str:
     return presentation.my_tickets_entry(
         title=ticket.pr_title,
         url=ticket.pr_url,
         repository_full_name=ticket.repository_full_name,
         pr_number=ticket.pr_number,
-        status=ticket_status_of(ticket),
+        status=ticket_status_of(ticket, viewer_id=viewer_id, author=is_author(ticket, viewer_id, profile)),
         ticket_url=(
             f"https://discord.com/channels/{ticket.guild_id}/{ticket.channel_id}"
             f"/{ticket.message_id}"
@@ -967,9 +967,9 @@ class GitHubTickets(commands.Cog):
             excluded_ticket_ids=await self.store.excluded_ticket_ids(guild_id, user_id),
         )
         return presentation.my_tickets_pages(
-            waiting_for_you=[_my_ticket_entry(t) for t in groups.waiting_for_you],
-            waiting_for_others=[_my_ticket_entry(t) for t in groups.waiting_for_others],
-            open_in_your_teams=[_my_ticket_entry(t) for t in groups.open_in_your_teams],
+            waiting_for_you=[_my_ticket_entry(t, user_id, profile) for t in groups.waiting_for_you],
+            waiting_for_others=[_my_ticket_entry(t, user_id, profile) for t in groups.waiting_for_others],
+            open_in_your_teams=[_my_ticket_entry(t, user_id, profile) for t in groups.open_in_your_teams],
         )
 
     @discord.app_commands.guild_only()
@@ -1127,14 +1127,14 @@ class GitHubTickets(commands.Cog):
             self._ticket_operations.discard(done)
             done.set_result(None)
 
-    async def _ticket_action(self, action, public_token: str, actor: TicketActor):
+    async def _ticket_action(self, action, public_token: str, actor: TicketActor, **kwargs):
         with self._ticket_operation() as admitted:
             if not admitted:
                 return TicketResult(False, presentation.TICKET_NOT_ACTIVE)
             ticket = await self.store.get_ticket_by_public_token(public_token)
             if ticket is None or not self._serves(ticket.guild_id):
                 return TicketResult(False, presentation.TICKET_NOT_ACTIVE)
-            return await action(ticket.ticket_id, actor)
+            return await action(ticket.ticket_id, actor, **kwargs)
 
     async def _claim_ticket(self, public_token: str, actor: TicketActor):
         return await self._ticket_action(self.coordinator.claim, public_token, actor)
@@ -1142,8 +1142,12 @@ class GitHubTickets(commands.Cog):
     async def _decline_ticket(self, public_token: str, actor: TicketActor):
         return await self._ticket_action(self.coordinator.decline, public_token, actor)
 
-    async def _unassign_ticket(self, public_token: str, actor: TicketActor):
-        return await self._ticket_action(self.coordinator.unassign, public_token, actor)
+    async def _unassign_ticket(
+        self, public_token: str, actor: TicketActor, *, selected_id: int | None = None
+    ):
+        return await self._ticket_action(
+            self.coordinator.unassign, public_token, actor, selected_id=selected_id
+        )
 
     async def _finish_ticket(self, public_token: str, actor: TicketActor):
         return await self._ticket_action(self.coordinator.mark_finished, public_token, actor)
@@ -1794,7 +1798,7 @@ class GitHubTickets(commands.Cog):
         now = datetime.now(timezone.utc)
         affected = await self.coordinator.redact_user(user_id, updated_at=now)
         for ticket in affected:
-            if not self._serves(ticket.guild_id) or ticket.state is TicketState.CLAIMED:
+            if not self._serves(ticket.guild_id):
                 continue
             await self.coordinator.sync_projection(ticket.ticket_id)
         if any(ticket.next_action_at is not None for ticket in affected):

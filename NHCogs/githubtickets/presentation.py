@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from bisect import bisect_right
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
 from NHCogs.messages import message as catalog_text
 
-from .models import ReviewProgress, ReviewStatus, SkippedPing
+from .models import AssignedReviewer, RequestedReviewer, ReviewProgress, ReviewStatus, SkippedPing
 
 DISCORD_MESSAGE_LIMIT = 2_000
 DISCORD_EMBED_AUTHOR_LIMIT = 256
@@ -112,7 +113,8 @@ TICKET_CHANNEL_NOT_CONFIGURED = catalog_text(
 )
 CANNOT_USE_ACTION = catalog_text("githubtickets.ui.cannot_use_action")
 TICKET_NOT_ACTIVE = catalog_text("githubtickets.ui.ticket_not_active")
-TICKET_ALREADY_CLAIMED = catalog_text("githubtickets.ui.ticket_already_claimed")
+SELECT_REVIEWER = catalog_text("githubtickets.ui.select_reviewer")
+MORE_REVIEWERS = catalog_text("githubtickets.ui.more_reviewers")
 AUTOMATIC_REQUIRES_TEAM = catalog_text("githubtickets.ui.automatic_requires_team")
 DIRECT_REQUIRES_REVIEWER = catalog_text("githubtickets.ui.direct_requires_reviewer")
 SELF_REVIEW_DENIED = catalog_text("githubtickets.ui.self_review_denied")
@@ -286,6 +288,13 @@ def ticket_status(
     return TicketStatus(text, color)
 
 
+def requested_status(since: datetime, *, has_conflicts: bool) -> TicketStatus:
+    text = catalog_text("githubtickets.ticket_status.request", since=_relative_time(since))
+    if has_conflicts:
+        text = catalog_text("githubtickets.ticket_status.with_conflicts", status=text)
+    return TicketStatus(text, TICKET_OPEN_COLOR)
+
+
 def my_tickets_entry(
     *,
     title: str,
@@ -342,6 +351,49 @@ def my_tickets_pages(
     return tuple(pages) or (catalog_text("githubtickets.my_tickets.empty"),)
 
 
+def _reviewer_line(person: AssignedReviewer | RequestedReviewer) -> str:
+    name = f"<@{person.user_id}>"
+    login = _single_line((person.github_username or "").replace("`", "")).replace("@", "@\u200b")
+    if login:
+        name = catalog_text("githubtickets.ticket_embed.reviewer_github", mention=name, login=login)
+    if isinstance(person, RequestedReviewer):
+        return catalog_text(
+            "githubtickets.ticket_embed.request", reviewer=name, since=_relative_time(person.requested_at)
+        )
+    progress = person.progress
+    line = catalog_text(
+        f"githubtickets.ticket_embed.{progress.status.value}",
+        reviewer=name,
+        since=_relative_time(progress.since or person.assigned_at),
+    )
+    if progress.commits_pushed_at:
+        line = catalog_text(
+            "githubtickets.ticket_status.with_new_commits",
+            status=line, pushed=_relative_time(progress.commits_pushed_at),
+        )
+    return line
+
+
+def _reviewer_group(
+    heading: str, people: Sequence[AssignedReviewer | RequestedReviewer], budget: int
+) -> str:
+    lines = [heading]
+    used = len(heading)
+    for index, person in enumerate(people):
+        line = _reviewer_line(person)
+        remaining = len(people) - index
+        reserve = (
+            len(catalog_text("githubtickets.ticket_embed.more", count=remaining - 1)) + 1
+            if remaining > 1 else 0
+        )
+        if used + len(line) + 1 + reserve > budget:
+            lines.append(catalog_text("githubtickets.ticket_embed.more", count=remaining))
+            break
+        lines.append(line)
+        used += len(line) + 1
+    return "\n".join(lines)
+
+
 def ticket_embed(
     *,
     title: str,
@@ -350,8 +402,9 @@ def ticket_embed(
     repository_full_name: str = "",
     pr_number: int = 0,
     teams: Sequence[str] = (),
-    reviewer_mention: str | None = None,
-    reviewer_github: str | None = None,
+    assigned: Sequence[AssignedReviewer] = (),
+    review_requests: Sequence[RequestedReviewer] = (),
+    has_conflicts: bool = False,
     status: TicketStatus,
 ) -> TicketEmbed:
     repo = repository_short_name(repository_full_name, url)
@@ -370,35 +423,34 @@ def ticket_embed(
     safe_title = _truncate_escaped_markdown(
         _escape_link_title(title), MAX_PR_TITLE_LENGTH
     )
-    if reviewer_mention is not None:
-        safe_github = (
-            _single_line(reviewer_github.replace("`", "")).replace("@", "@\u200b")
-            if reviewer_github
-            else ""
+    description = catalog_text("githubtickets.ticket_embed.description_open", author_mention=author_mention)
+    if not assigned:
+        description += f"\n{status.text}"
+    if has_conflicts:
+        description += "\n" + catalog_text("githubtickets.ticket_embed.conflicts")
+    if assigned:
+        budget = DISCORD_EMBED_DESCRIPTION_LIMIT - len(description) - 2
+        if review_requests:
+            # Always leave room for the first request and a remaining count
+            budget -= len(catalog_text("githubtickets.ticket_embed.requested")) + 3
+            budget -= len(_reviewer_line(review_requests[0]))
+            if len(review_requests) > 1:
+                budget -= len(catalog_text(
+                    "githubtickets.ticket_embed.more", count=len(review_requests) - 1
+                )) + 1
+        description += "\n\n" + _reviewer_group(
+            catalog_text("githubtickets.ticket_embed.assigned"), assigned, budget
         )
-        if safe_github:
-            description = catalog_text(
-                "githubtickets.ticket_embed.description_claimed_github",
-                author_mention=author_mention,
-                reviewer_mention=reviewer_mention,
-                reviewer_github=safe_github,
-            )
-        else:
-            description = catalog_text(
-                "githubtickets.ticket_embed.description_claimed",
-                author_mention=author_mention,
-                reviewer_mention=reviewer_mention,
-            )
-    else:
-        description = catalog_text(
-            "githubtickets.ticket_embed.description_open",
-            author_mention=author_mention,
+    if review_requests:
+        description += "\n\n" + _reviewer_group(
+            catalog_text("githubtickets.ticket_embed.requested"), review_requests,
+            DISCORD_EMBED_DESCRIPTION_LIMIT - len(description) - 2,
         )
     return TicketEmbed(
         author_name=author_name,
         title=safe_title,
         url=url,
-        description=f"{description}\n{status.text}",
+        description=description,
         color=status.color,
     )
 
@@ -421,18 +473,42 @@ def _safe_login(login: str) -> str:
     return _escape_link_title(login).replace("@", "@\u200b")
 
 
-def _activity_notification(event: str, target: int | SkippedPing, **values: object) -> str:
-    if not isinstance(target, SkippedPing):
-        return catalog_text(
-            f"githubtickets.activity.{event}", target_mention=f"<@{target}>", **values
+ActivityGroup = tuple[int, ...] | tuple[SkippedPing, ...]
+ActivityTarget = int | SkippedPing | ActivityGroup
+
+
+def bounded_activity_notification(
+    recipients: ActivityGroup, render: Callable[[ActivityGroup], str]
+) -> tuple[tuple[int, ...], str]:
+    """Fit whole recipients and the omission count in one Discord message."""
+    # Discord accepts at most 100 IDs in allowed_mentions.users.
+    limit = min(100, len(recipients)) if isinstance(recipients[0], int) else len(recipients)
+    content = render(recipients[:limit])
+    if limit < len(recipients) or len(content) > DISCORD_MESSAGE_LIMIT:
+        def shortened(count: int) -> str:
+            return catalog_text(
+                "githubtickets.activity.more", message=render(recipients[:count]),
+                count=len(recipients) - count,
+            )
+
+        limit = bisect_right(
+            range(1, limit + 1), DISCORD_MESSAGE_LIMIT, key=lambda count: len(shortened(count))
         )
+        content = shortened(limit)
+    return tuple(uid for uid in recipients[:limit] if isinstance(uid, int)), content
+
+
+def _activity_notification(event: str, target: ActivityTarget, **values: object) -> str:
+    recipients = target if isinstance(target, tuple) else (target,)
+    mentions = " ".join(f"<@{uid}>" for uid in recipients if isinstance(uid, int))
+    if mentions:
+        return catalog_text(f"githubtickets.activity.{event}", target_mention=mentions, **values)
+    reasons = [
+        catalog_text(f"githubtickets.skipped_ping.{item.reason.value}", login=_safe_login(item.github_login))
+        for item in recipients if isinstance(item, SkippedPing)
+    ]
     return catalog_text(
-        f"githubtickets.activity_without_ping.{event}",
-        recipient=catalog_text(
-            f"githubtickets.skipped_ping.{target.reason.value}",
-            login=_safe_login(target.github_login),
-        ),
-        **values,
+        f"githubtickets.activity_without_ping.{event}", recipient=", ".join(reasons), **values
     )
 
 
@@ -461,12 +537,12 @@ def pr_rereview_activity_notification(target: int | SkippedPing, *, url: str) ->
     return _activity_notification("pr_rereview_requested", target, url=url)
 
 
-def pr_conflicts_resolved_notification(target: int | SkippedPing, *, url: str) -> str:
+def pr_conflicts_resolved_notification(target: ActivityTarget, *, url: str) -> str:
     return _activity_notification("pr_conflicts_resolved", target, url=url)
 
 
 def pr_push_activity_notification(
-    target: int | SkippedPing,
+    target: ActivityTarget,
     *,
     url: str,
     force_pushed: bool = False,
