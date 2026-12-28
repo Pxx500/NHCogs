@@ -287,6 +287,21 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(tl.value[1].kind, "reviewed")
                 self.assertEqual(tl.value[1].review_state, "approved")
 
+    def test_assignment_events_tell_apart_who_assigned(self):
+        with isolated_githubtickets_modules(Path("unused")) as mods:
+            for actor, expected in (
+                ({"id": 7, "login": "author", "type": "User"}, True),
+                ({"id": 502, "login": "rev-dev", "type": "User"}, False),
+                ({"id": 9, "login": "tickets[bot]", "type": "Bot"}, False),
+                (None, False),
+            ):
+                event = mods.github_app._decode_timeline_event({
+                    "id": 1, "event": "assigned", "actor": actor,
+                    "assignee": {"id": 502, "login": "rev-dev"},
+                    "created_at": "2026-12-22T00:01:00Z",
+                })
+                self.assertIs(event.assigned_by_other, expected)
+
     async def test_review_request_api_checks_all_pages_and_sends_only_one_login(self):
         with isolated_githubtickets_modules(Path("unused")) as mods:
             gh = mods.github_app

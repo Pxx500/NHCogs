@@ -465,6 +465,7 @@ class TicketCoordinator:
         respect_exclusions: bool = False,
         requested: bool = False,
         expected_request: RequestedReviewer | None = None,
+        ping: bool = False,
     ) -> TicketResult:
         async with self._ticket_lock(ticket_id):
             ticket = await self._store.get_ticket(ticket_id)
@@ -484,6 +485,7 @@ class TicketCoordinator:
                 github_user=github_user,
                 # A timed-out routing ping still allows an outstanding individual review
                 respect_exclusions=respect_exclusions or (requested and ticket.request(user_id) is None),
+                ping=ping,
             )
 
     async def _claim(
@@ -495,6 +497,7 @@ class TicketCoordinator:
         github_user: GitHubUser | None = None,
         request_review: bool = False,
         respect_exclusions: bool = False,
+        ping: bool = False,
     ) -> TicketResult:
         settings = await self._get_settings(ticket.guild_id)
         now = self._clock()
@@ -508,6 +511,7 @@ class TicketCoordinator:
             respect_exclusions=respect_exclusions,
             github_user=github_user,
             request_review=request_review,
+            ping=ping,
         ):
             return TicketResult(False, INACTIVE_TICKET)
 
@@ -615,12 +619,15 @@ class TicketCoordinator:
         ticket_id: int,
         *,
         expected: AssignedReviewer,
+        removed_at: datetime | None = None,
     ) -> TicketResult:
         async with self._ticket_lock(ticket_id):
             ticket = await self._store.get_ticket(ticket_id)
             if ticket is None or ticket.reviewer(expected.user_id) != expected:
                 return TicketResult(False, INACTIVE_TICKET)
-            return await self._unassign(ticket, expected.user_id, queue_github_unassign=False)
+            return await self._unassign(
+                ticket, expected.user_id, queue_github_unassign=False, removed_at=removed_at
+            )
 
     async def _unassign(
         self,
@@ -628,6 +635,7 @@ class TicketCoordinator:
         user_id: int,
         *,
         queue_github_unassign: bool,
+        removed_at: datetime | None = None,
     ) -> TicketResult:
         settings = await self._get_settings(ticket.guild_id)
         now = self._clock()
@@ -644,6 +652,7 @@ class TicketCoordinator:
             next_action_at=next_action_at,
             updated_at=now,
             queue_github_unassign=queue_github_unassign,
+            excluded_at=removed_at,
         )
         if former_assignee is None:
             return TicketResult(False, INACTIVE_TICKET)

@@ -47,6 +47,7 @@ from .models import (
 from .presentation import (
     bounded_activity_notification,
     direct_review_notification,
+    pr_assigned_notification,
     pr_conflicts_resolved_notification,
     pr_push_activity_notification,
     pr_rereview_activity_notification,
@@ -179,6 +180,7 @@ class _ClaimCandidate:
     queue_assign: bool = False
     historical: bool = False
     requested: bool = False
+    ping: bool = False
 
 
 def _requests_at_timeline_start(
@@ -216,6 +218,7 @@ def _chronological_claim_candidates(
     entries: list[tuple[int, _ClaimCandidate | AssignedReviewer]] = []
     assignment_positions: dict[int, int] = {}
     removals: dict[int, int] = {}
+    pings: set[int] = set()
     for pos, event in enumerate(events):
         user = event.actor
         if user is None:
@@ -224,7 +227,9 @@ def _chronological_claim_candidates(
             assignment_positions[user.user_id] = pos
         if event.event_id in seen_event_ids:
             continue
-        if event.kind == "unassigned":
+        if event.kind == "assigned" and event.assigned_by_other:
+            pings.add(user.user_id)
+        elif event.kind == "unassigned":
             requested.discard(user.user_id)
             for reviewer in ticket.assigned:
                 if (
@@ -240,6 +245,7 @@ def _chronological_claim_candidates(
             # A comment consumes the request too, even though it cannot claim.
             was_requested = user.user_id in requested
             requested.discard(user.user_id)
+            pings.discard(user.user_id)
             historical = event.occurred_at < ticket.created_at
             if (
                 pos in superseded or user.is_bot
@@ -256,7 +262,7 @@ def _chronological_claim_candidates(
             ))
 
     entries.extend(_snapshot_assignments(
-        ticket, snapshot, observed_assignees, assignment_positions, removals
+        ticket, snapshot, observed_assignees, assignment_positions, removals, pings=pings
     ))
     return tuple(entry for _, entry in sorted(entries, key=lambda item: item[0]))
 
@@ -267,6 +273,8 @@ def _snapshot_assignments(
     observed_assignees: frozenset[int],
     assignment_positions: dict[int, int],
     removals: dict[int, int],
+    *,
+    pings: set[int],
 ) -> Iterable[tuple[int, _ClaimCandidate | AssignedReviewer]]:
     assignees = snapshot.assignees if snapshot is not None else ()
     if snapshot is not None:
@@ -282,7 +290,9 @@ def _snapshot_assignments(
             user, github_author_id=ticket.github_author_id, github_author_login=ticket.github_author_login
         ):
             continue
-        yield assignment_positions.get(user.user_id, -1), _ClaimCandidate(user)
+        yield assignment_positions.get(user.user_id, -1), _ClaimCandidate(
+            user, ping=user.user_id in pings
+        )
 
 
 def _is_profile_user(profile: Profile | AssignedReviewer, user: GitHubUser) -> bool:
@@ -1540,6 +1550,7 @@ class GitHubSyncService:
             )
             ticket = await self._store.get_ticket(ticket.ticket_id) or ticket
 
+        await self._lift_unassignments(ticket, snapshot, timeline_events or ())
         if not pending_assignee_now and next_initial_reviews_checked:
             ticket = await self._reconcile_active_requested_routing(
                 ticket,
@@ -1759,6 +1770,22 @@ class GitHubSyncService:
             return False
         return True
 
+    async def _lift_unassignments(
+        self,
+        ticket: Ticket,
+        snapshot: PullRequestSnapshot | None,
+        events: Sequence[TimelineEvent],
+    ) -> None:
+        """Requesting a review from someone who left the ticket brings them back."""
+        times = _request_times(events)
+        for user in snapshot.requested_reviewers if snapshot is not None else ():
+            requested_at = times.get(user.user_id)
+            if requested_at is None:
+                continue
+            member_id = await self._resolve_eligible_member(ticket.guild_id, user)
+            if member_id is not None and ticket.reviewer(member_id) is None:
+                await self._store.lift_unassignment(ticket.ticket_id, member_id, requested_at)
+
     async def _sync_review_requests(
         self, ticket: Ticket, users: Sequence[GitHubUser], events: Sequence[TimelineEvent],
         *, sync_state: PullRequestSyncState | None = None,
@@ -1973,7 +2000,11 @@ class GitHubSyncService:
         *,
         seen_event_ids: set[str],
     ) -> tuple[str | None, bool, bool]:
-        progress, retry_history = await self._advance_review_progress(ticket, timeline_events)
+        known = {uid for uid, _ in sync_state.requested_reviewers} if sync_state else set()
+        requested = {user.user_id for user in _effective_requests(snapshot, sync_state)}
+        progress, retry_history = await self._advance_review_progress(
+            ticket, timeline_events, new_requests=requested - known
+        )
         head = (snapshot.head_sha if snapshot else None) or (
             sync_state.last_head_sha if sync_state else None
         )
@@ -1985,7 +2016,10 @@ class GitHubSyncService:
                 current = await self._store.get_ticket(ticket.ticket_id)
                 if current is None or current.reviewer(uid) != reviewer:
                     continue
-                progress[uid] = await self._deliver_rereview_ping(ticket, uid, progress[uid])
+                progress[uid] = await self._deliver_reviewer_ping(
+                    ticket, reviewer, progress[uid],
+                    requested=reviewer.github_user_id in requested,
+                )
             if pending or prior_assignees.get(uid) != reviewer.assigned_at:
                 progress[uid] = replace(progress[uid], silent_head_sha=head)
             elif head is None or reviewer.progress.silent_head_sha != head:
@@ -2007,8 +2041,13 @@ class GitHubSyncService:
         )
 
     async def _advance_review_progress(
-        self, ticket: Ticket, timeline_events: Sequence[TimelineEvent] | None
+        self,
+        ticket: Ticket,
+        timeline_events: Sequence[TimelineEvent] | None,
+        *,
+        new_requests: set[int],
     ) -> tuple[dict[int, ReviewProgress], bool]:
+        request_times = _request_times(timeline_events or ())
         updated = {r.user_id: r.progress for r in ticket.assigned}
         recent = _ordered_timeline_events(timeline_events or ())
         history: list[TimelineEvent] | None = None
@@ -2017,6 +2056,12 @@ class GitHubSyncService:
             if reviewer.github_user_id is None and not reviewer.github_username:
                 continue
             previous = reviewer.progress
+            requested_at = (
+                request_times.get(reviewer.github_user_id)
+                if reviewer.github_user_id in new_requests else None
+            )
+            if requested_at is not None and requested_at >= reviewer.assigned_at.replace(microsecond=0):
+                previous = replace(previous, rereview_ping_pending=True)
             if not previous.history_read and history is None and not retry:
                 # One full read serves everyone who joined since the previous poll
                 events = await self._reread_timeline(ticket)
@@ -2025,6 +2070,7 @@ class GitHubSyncService:
                 else:
                     history = _ordered_timeline_events(events)
             if not previous.history_read and history is None:
+                updated[reviewer.user_id] = previous
                 continue
             progress = advance_review_progress(
                 previous,
@@ -2040,7 +2086,12 @@ class GitHubSyncService:
             )
             updated[reviewer.user_id] = replace(
                 progress, history_read=True,
-                rereview_ping_pending=progress.rereview_ping_pending or newly_requested,
+                rereview_ping_pending=(
+                    progress.rereview_ping_pending
+                    or newly_requested
+                    # Reviews from before an assignment do not answer its ping
+                    or (previous.rereview_ping_pending and not previous.history_read)
+                ),
             )
         return updated, retry
 
@@ -2059,21 +2110,48 @@ class GitHubSyncService:
             return None
         return None if result.not_found else result.value or ()
 
-    async def _deliver_rereview_ping(
-        self, ticket: Ticket, user_id: int, progress: ReviewProgress
+    async def _deliver_reviewer_ping(
+        self, ticket: Ticket, reviewer: AssignedReviewer, progress: ReviewProgress, *, requested: bool
     ) -> ReviewProgress:
+        """Tell an assigned reviewer about their assignment, first request or repeated request."""
         settled = replace(progress, rereview_ping_pending=False)
-        reviewer = await self._store.get_profile(ticket.guild_id, user_id)
-        target = _push_ping_target(reviewer)
-        if target is None:
+        profile = await self._store.get_profile(ticket.guild_id, reviewer.user_id)
+        target: int | SkippedPing | None
+        if progress.status is ReviewStatus.REREVIEW_REQUESTED:
+            target = _push_ping_target(profile)
+            if target is None:
+                return settled
+            content = pr_rereview_activity_notification(target, url=ticket.pr_url)
+        elif profile is None or not reviewer.github_username:
             return settled
+        else:
+            target = reviewer.user_id
+            if ticket.routing_mode not in (RoutingMode.AUTOMATIC, RoutingMode.DIRECT_AUTOMATIC):
+                target = SkippedPing(reviewer.github_username, SkippedPingReason.TICKET_PINGS_DISABLED)
+            if not requested:
+                content = pr_assigned_notification(target)
+            elif isinstance(target, SkippedPing):
+                content = pr_review_request_notification(target)
+            else:
+                content = direct_review_notification(f"<@{target}>")
         delivered = await self._deliver_activity_ping(
             ticket,
             target=target,
-            content=pr_rereview_activity_notification(target, url=ticket.pr_url),
-            action="send PR re-review ping",
+            content=content,
+            action="send reviewer ping",
         )
-        return settled if delivered else progress
+        if not delivered:
+            return progress
+        if (
+            isinstance(target, int)
+            and progress.status is not ReviewStatus.REREVIEW_REQUESTED
+            and reviewer.github_user_id is not None
+        ):
+            await self._store.record_review_request_ping(
+                ticket.ticket_id, target,
+                GitHubUser(reviewer.github_user_id, reviewer.github_username or ""), self._clock(),
+            )
+        return settled
 
     async def _save_review_progress(
         self, ticket: Ticket, progress: dict[int, ReviewProgress], *, commits_pushed: bool
@@ -2365,9 +2443,18 @@ class GitHubSyncService:
             prior_requests=prior_requests,
         )
         claimed = {r.user_id for r in ticket.assigned}
+        removal_times = {
+            event.actor.user_id: event.occurred_at
+            for event in _ordered_timeline_events(timeline_events)
+            if event.kind == "unassigned" and event.actor and event.event_id not in seen_event_ids
+        }
         for change in candidates:
             if isinstance(change, AssignedReviewer):
-                removed = await self._coordinator.unassign_from_github(ticket.ticket_id, expected=change)
+                removed = await self._coordinator.unassign_from_github(
+                    ticket.ticket_id, expected=change,
+                    # A review request can follow the removal before the bot sees either
+                    removed_at=removal_times.get(change.github_user_id or 0),
+                )
                 if removed.success:
                     claimed.discard(change.user_id)
                 continue
@@ -2384,6 +2471,7 @@ class GitHubSyncService:
                 respect_exclusions=change.historical,
                 requested=change.requested,
                 expected_request=ticket.request(member_id),
+                ping=change.ping,
             )
             if result.success:
                 claimed.add(member_id)

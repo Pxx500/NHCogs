@@ -462,6 +462,10 @@ def direct_review_notification(target_mention: str) -> str:
     )
 
 
+def pr_assigned_notification(target: int | SkippedPing) -> str:
+    return _activity_notification("pr_assigned", target)
+
+
 def automatic_review_notification(target_mention: str) -> str:
     return catalog_text(
         "githubtickets.automatic_review_notification.was_automatically_selected_for_review",

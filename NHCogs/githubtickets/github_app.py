@@ -224,6 +224,7 @@ class TimelineEvent:
     parent_shas: tuple[str, ...] = ()
     lists_conflicts: bool = False
     requested_by_bot: bool = False
+    assigned_by_other: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1220,6 +1221,7 @@ def _decode_assignment_timeline_event(
     ):
         return None
     actor = _decode_user(assignee)
+    performer = raw.get("actor")
     occurred_at = _parse_datetime(created_at)
     raw_id = raw.get("id") or raw.get("node_id")
     event_id = (
@@ -1230,6 +1232,12 @@ def _decode_assignment_timeline_event(
     return TimelineEvent(
         kind=kind,
         actor=actor,
+        assigned_by_other=(
+            kind == "assigned"
+            and isinstance(performer, Mapping)
+            and performer.get("id") != actor.user_id
+            and not _is_bot_user(performer, str(performer.get("login", "")))
+        ),
         occurred_at=occurred_at,
         event_id=event_id,
     )
