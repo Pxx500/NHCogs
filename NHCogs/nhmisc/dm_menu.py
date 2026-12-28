@@ -13,6 +13,8 @@ from ..messages import message
 
 NO_MENTIONS = discord.AllowedMentions.none()
 DISCORD_REQUEST_ERRORS = (discord.HTTPException, OSError, asyncio.TimeoutError)
+PRIVACY_COMMAND = "privacy"
+PRIVACY_POLICY_URL = "https://github.com/Pxx500/NHCogs/blob/master/PRIVACY.md"
 
 
 def text(key):
@@ -21,12 +23,11 @@ def text(key):
 
 @dataclass
 class Menu:
-    original: discord.Message
+    user_id: int
+    channel: discord.DMChannel
     expires_at: float
-    content: str
-    attachments: tuple
+    view: discord.ui.View
     message: discord.Message | None = None
-    view: discord.ui.View | None = None
     timer: asyncio.TimerHandle | None = None
 
 
@@ -50,38 +51,67 @@ class DMMenu:
         return cog, tuple(eligible(user_id))
 
     async def on_message(self, original):
+        ctx = await self.bot.get_context(original)
+        # A policy request must never become part of a report draft
+        if ctx.valid and ctx.command.qualified_name == PRIVACY_COMMAND:
+            return
         reports = self._reports()
         if reports is not None and await reports.intake.receive(original):
             return
-        _github_cog, eligible_guilds = self._github_tickets(original.author.id)
-        if reports is None and not eligible_guilds:
+        if ctx.valid or original.reference is not None or not (original.content or original.attachments):
             return
-        if original.reference is not None or not (original.content or original.attachments):
-            return
-        ctx = await self.bot.get_context(original)
-        if ctx.valid:
-            return
-        entry = self.entries.get(original.author.id)
+        previous = self.entries.get(original.author.id)
         loop = asyncio.get_running_loop()
-        if entry and loop.time() < entry.expires_at:
+        if previous and loop.time() < previous.expires_at:
             return
-        if entry:
-            self.forget(original.author.id, entry)
-            self._schedule_retired_edit(entry)
+        if previous:
+            self.forget(original.author.id, previous)
+            self._schedule_retired_edit(previous)
 
-        entry = Menu(
-            original, loop.time() + INTERACTIVE_VIEW_TIMEOUT_SECONDS, original.content, tuple(original.attachments)
-        )
-        self.entries[original.author.id] = entry
+        _github_cog, eligible_guilds = self._github_tickets(original.author.id)
         view = discord.ui.View(timeout=None)
-        if reports is not None:
+        embed = discord.Embed(title=text("menu_title"))
+        entry = None
+        if reports is not None or eligible_guilds:
+            entry = Menu(
+                original.author.id, original.channel, loop.time() + INTERACTIVE_VIEW_TIMEOUT_SECONDS, view
+            )
+            self._add_actions(entry, original, reports is not None, eligible_guilds)
+            self.entries[entry.user_id] = entry
+            entry.timer = loop.call_at(entry.expires_at, self._schedule_expiry, entry)
+            embed.description = (
+                text("menu_body") if reports is not None else message("nhmisc.menu_expiry")
+            )
+        view.add_item(
+            discord.ui.Button(
+                label=message("nhmisc.menu_privacy"),
+                style=discord.ButtonStyle.link,
+                url=PRIVACY_POLICY_URL,
+            )
+        )
+        try:
+            sent = await for_bot(self.bot).send_message(
+                Priority.REPLY, original.channel, embed=embed, view=view, allowed_mentions=NO_MENTIONS,
+            )
+        except DISCORD_REQUEST_ERRORS:
+            if entry is not None:
+                self.forget(entry.user_id, entry)
+            return
+        if entry is not None:
+            entry.message = sent
+            if self.entries.get(entry.user_id) is not entry and view.is_finished():
+                await self._disable(entry)
+
+    def _add_actions(self, entry, original, allow_report, eligible_guilds):
+        if allow_report:
+            content, attachments = original.content, tuple(original.attachments)
             report = discord.ui.Button(label=text("menu_report"), style=discord.ButtonStyle.primary)
 
             async def open_report(interaction):
-                await self._open_report(entry, interaction)
+                await self._open_report(entry, interaction, original, content, attachments)
 
             report.callback = open_report
-            view.add_item(report)
+            entry.view.add_item(report)
         if eligible_guilds:
             developer_profile = discord.ui.Button(
                 label=message("githubtickets.ui.developer_profile"),
@@ -92,56 +122,38 @@ class DMMenu:
                 await self._open_developer_profile(entry, interaction)
 
             developer_profile.callback = open_developer_profile
-            view.add_item(developer_profile)
-        entry.view = view
-        entry.timer = loop.call_at(entry.expires_at, self._schedule_expiry, entry)
-        try:
-            entry.message = await for_bot(self.bot).send_message(
-                Priority.REPLY,
-                original.channel,
-                embed=discord.Embed(title=text("menu_title"), description=text("menu_body")),
-                view=view,
-                allowed_mentions=NO_MENTIONS,
-            )
-        except DISCORD_REQUEST_ERRORS:
-            self.forget(original.author.id, entry)
-            return
-        if self.entries.get(original.author.id) is not entry and entry.view.is_finished():
-            await self._disable(entry)
+            entry.view.add_item(developer_profile)
 
-    async def _open_report(self, entry, interaction):
-        user_id = entry.original.author.id
+    async def _claim_menu(self, entry, interaction) -> bool:
+        user_id = entry.user_id
         if (
             interaction.user.id != user_id
             or self.entries.get(user_id) is not entry
             or asyncio.get_running_loop().time() >= entry.expires_at
         ):
             await self._tell(interaction, "expired")
-            return
+            return False
         self.forget(user_id, entry)
         await interaction.response.defer(ephemeral=True)
         await self._disable(entry)
+        return True
+
+    async def _open_report(self, entry, interaction, original, content, attachments):
+        if not await self._claim_menu(entry, interaction):
+            return
         reports = self._reports()
         if reports is None:
             await self._tell(interaction, "unavailable")
             return
         try:
-            await reports.intake.start_menu(entry.original, entry.content, entry.attachments)
+            await reports.intake.start_menu(original, content, attachments)
         except DISCORD_REQUEST_ERRORS:
             await self._tell(interaction, "unavailable")
 
     async def _open_developer_profile(self, entry, interaction):
-        user_id = entry.original.author.id
-        if (
-            interaction.user.id != user_id
-            or self.entries.get(user_id) is not entry
-            or asyncio.get_running_loop().time() >= entry.expires_at
-        ):
-            await self._tell(interaction, "expired")
+        if not await self._claim_menu(entry, interaction):
             return
-        self.forget(user_id, entry)
-        await interaction.response.defer(ephemeral=True)
-        await self._disable(entry)
+        user_id = entry.user_id
         cog, eligible_guilds = self._github_tickets(user_id)
         if cog is None or not eligible_guilds:
             await send_interaction_reply(
@@ -152,7 +164,7 @@ class DMMenu:
             )
             return
         try:
-            await cog.open_dm_profile_menu(entry.original.channel, user_id, eligible_guilds)
+            await cog.open_dm_profile_menu(entry.channel, user_id, eligible_guilds)
         except DISCORD_REQUEST_ERRORS:
             await send_interaction_reply(
                 interaction,
@@ -176,7 +188,7 @@ class DMMenu:
         try:
             await for_bot(self.bot).run_scoped(
                 Priority.REPLY,
-                ("edit-message", entry.original.channel.id),
+                ("edit-message", entry.channel.id),
                 entry.message.edit,
                 **kwargs,
             )
@@ -185,7 +197,7 @@ class DMMenu:
                 try:
                     await for_bot(self.bot).send_message(
                         Priority.REPLY,
-                        entry.original.channel,
+                        entry.channel,
                         text("expired"),
                         allowed_mentions=NO_MENTIONS,
                     )
@@ -204,7 +216,7 @@ class DMMenu:
         task.add_done_callback(self.tasks.discard)
 
     async def _expire(self, entry):
-        if self.forget(entry.original.author.id, entry):
+        if self.forget(entry.user_id, entry):
             await self._disable(entry, expired=True)
 
     def forget(self, user_id, entry=None):
@@ -214,8 +226,7 @@ class DMMenu:
         del self.entries[user_id]
         if current.timer:
             current.timer.cancel()
-        if current.view:
-            current.view.stop()
+        current.view.stop()
         return True
 
     async def stop(self):

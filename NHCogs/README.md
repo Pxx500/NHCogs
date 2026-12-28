@@ -65,6 +65,12 @@ title and can be filtered if edited.
 Red reads the installation notice, cog descriptions, and end-user data statements
 directly from the corresponding `info.json` files.
 
+## Privacy policy
+
+Anyone can use `[p]privacy` in an approved server or a direct message to get a link
+to [NHBot's privacy policy](../PRIVACY.md). You can also send NHBot a direct
+message and select **Privacy Policy** in the [DM Menu](nhmisc/README.md#direct-messages).
+
 ## Shared commands
 
 Only a Red bot owner can use the commands below. Run them in a private channel.
