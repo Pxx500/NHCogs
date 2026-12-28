@@ -728,17 +728,38 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         await self.poll(4)
         self.assertEqual(
             self.unpinged,
-            [
-                (None, "Review requested from Stranger (unknown Discord user)"),
-                (None, "Review requested from DevB (ticket already claimed)"),
-            ],
+            [(None, "Review requested from Stranger (unknown Discord user)")],
         )
+        self.assertEqual(self.pings, [(102, "<@102> was directly requested for review")])
 
         await self.request((802, "DevB"))
         await self.poll(5)
         await self.request((802, "DevB"), (900, "Stranger"))
         await self.poll(6)
-        self.assertEqual(len(self.unpinged), 3)
+        self.assertEqual((len(self.pings), len(self.unpinged)), (1, 2))
+        await self.request((900, "Stranger"))
+        await self.poll(7)
+        await self.request((802, "DevB"), (900, "Stranger"))
+        await self.poll(8)
+        self.assertEqual((len(self.pings), len(self.unpinged)), (2, 2))
+        self.assertIn("Your review was requested again", self.pings[-1][1])
+
+        await self.set_push_pings(False, user_id=102)
+        await self.request()
+        await self.poll(9)
+        await self.request((802, "DevB"))
+        await self.poll(10)
+        self.assertEqual(len(self.pings), 2)
+        self.assertIn("requested again from DevB (pings disabled)", self.unpinged[-1][1])
+
+        await self.coordinator.unassign(
+            self.ticket_id, self.mods.coordinator.TicketActor(101, True, False)
+        )
+        await self.sync.drain_outbox_once()
+        await self.poll(11)
+        ticket = await self.store.get_ticket(self.ticket_id)
+        self.assertIsNone(ticket.github_direct_target_id)
+        self.assertEqual((ticket.ping_count, ticket.automatic_ping_count), (2, 0))
 
     async def test_open_ticket_reports_only_reviewers_it_cannot_ping(self):
         await self.coordinator.unassign(
@@ -854,6 +875,77 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
             self.unpinged, [(None, "Review requested from DevB (declined this ticket)")]
         )
 
+    async def test_request_seen_during_a_discord_claim_pings_the_reviewer(self):
+        actor = self.mods.coordinator.TicketActor(101, True, False)
+        await self.coordinator.unassign(self.ticket_id, actor)
+        await self.sync.drain_outbox_once()
+        await self.poll(3)
+        await self.request((802, "DevB"))
+        read_timeline = self.client.list_issue_timeline
+
+        async def claim_during_read(*args, **kwargs):
+            self.client.list_issue_timeline = read_timeline
+            result = await read_timeline(*args, **kwargs)
+            self.assertTrue((await self.coordinator.claim(self.ticket_id, actor)).success)
+            return result
+
+        self.client.list_issue_timeline = claim_during_read
+        await self.poll(4)
+        await self.sync.drain_outbox_once()
+        await self.poll(5)
+        self.assertEqual(self.pings, [(102, "<@102> was directly requested for review")])
+
+    async def test_routing_ping_sent_while_reporting_is_not_repeated(self):
+        await self.coordinator.unassign(
+            self.ticket_id, self.mods.coordinator.TicketActor(101, True, False)
+        )
+        await self.sync.drain_outbox_once()
+        await self.poll(3)
+        send = self.sync._send_activity_ping
+
+        async def ping_after_routing(*args):
+            self.clock[0] = at(5)
+            await self.coordinator.process_due(self.ticket_id)
+            await send(*args)
+
+        self.sync._send_activity_ping = ping_after_routing
+        await self.request((900, "Stranger"), (802, "DevB"))
+        await self.poll(4)
+        ticket = await self.store.get_ticket(self.ticket_id)
+        self.assertEqual(ticket.current_target_id, 102)
+        self.assertEqual((self.pings, len(self.unpinged)), ([], 1))
+
+    async def test_no_ping_is_recorded_after_the_ticket_is_finished(self):
+        send = self.sync._send_activity_ping
+
+        async def finish_during_send(*args):
+            await send(*args)
+            await self.store.begin_finishing(self.ticket_id, self.clock[0])
+
+        self.sync._send_activity_ping = finish_during_send
+        await self.request((802, "DevB"), (900, "Stranger"))
+        await self.poll(4)
+        self.assertEqual((len(self.pings), self.unpinged), (1, []))
+        self.assertEqual(await self.store.list_pings(self.ticket_id), ())
+
+    async def test_claimed_ticket_does_not_ping_a_reviewer_who_declined(self):
+        first, second = (
+            self.mods.coordinator.TicketActor(uid, True, False) for uid in (101, 102)
+        )
+        await self.coordinator.unassign(self.ticket_id, first)
+        await self.sync.drain_outbox_once()
+        await self.poll(3)
+        self.assertTrue((await self.coordinator.decline(self.ticket_id, second)).success)
+        self.assertTrue((await self.coordinator.claim(self.ticket_id, first)).success)
+        await self.sync.drain_outbox_once()
+        await self.poll(4)
+        await self.request((802, "DevB"))
+        await self.poll(5)
+        self.assertEqual(self.pings, [])
+        self.assertEqual(
+            self.unpinged, [(None, "Review requested from DevB (declined this ticket)")]
+        )
+
     async def test_former_direct_target_and_ticket_opener_get_a_reason(self):
         modes, actions = self.mods.models.RoutingMode, self.mods.models.NextAction
         reasons = self.mods.models.SkippedPingReason
@@ -868,7 +960,9 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         reviewer = self.mods.github_app.GitHubUser(802, "DevB")
 
         async def reason(ticket, user):
-            message = await self.sync._review_request_message(ticket, user, first_sync=False)
+            message = await self.sync._review_request_message(
+                ticket, user, synced_ticket=ticket, first_sync=False
+            )
             return message and message[0].reason
 
         self.assertIsNone(await reason(ticket, reviewer))
@@ -877,7 +971,10 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         claimed = replace(
             ticket, state=self.mods.models.TicketState.CLAIMED, assignee_id=101, next_action=None
         )
-        self.assertIs(await reason(claimed, reviewer), reasons.TICKET_CLAIMED)
+        message = await self.sync._review_request_message(
+            claimed, reviewer, synced_ticket=claimed, first_sync=False
+        )
+        self.assertEqual(message[0], 102)
         opened = replace(ticket, author_id=102, direct_target_id=None, next_action=None)
         self.assertIs(await reason(opened, reviewer), reasons.OPENED_TICKET)
 
@@ -904,6 +1001,35 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SkippedRequestCreationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_requested_reviewer_is_pinged_once_when_the_pull_request_has_an_assignee(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            isolated_githubtickets_modules(Path(tmp)) as mods,
+        ):
+            gh = mods.github_app
+            store, client, _, sync, _, _ = (
+                await regressions.ReviewRegressionTests()._make_env(mods, Path(tmp), NOW)
+            )
+            try:
+                pings = []
+
+                async def ping(_thread_id, target, content):
+                    pings.append((target, content))
+
+                sync._send_activity_ping = ping
+                client.bump_pr(
+                    labels=("Discord Ticket",),
+                    head_sha="sha1",
+                    assignees=(gh.GitHubUser(801, "DevA"),),
+                    requested_reviewers=(gh.GitHubUser(801, "DevA"), gh.GitHubUser(802, "DevB")),
+                )
+                await sync.poll_labeled_pull_requests_once()
+                for _ in range(2):
+                    await sync.poll_active_tickets_once()
+                self.assertEqual(pings, [(102, "<@102> was directly requested for review")])
+            finally:
+                store.close()
+
     async def test_requests_made_before_the_ticket_are_reported(self):
         for discovered in (True, False):
             with (

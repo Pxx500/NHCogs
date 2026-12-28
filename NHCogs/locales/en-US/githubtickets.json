@@ -212,7 +212,6 @@
   "skipped_ping.no_access": "{login} (no access to tickets)",
   "skipped_ping.opened_ticket": "{login} (opened this ticket)",
   "skipped_ping.pings_disabled": "{login} (pings disabled)",
-  "skipped_ping.ticket_claimed": "{login} (ticket already claimed)",
   "skipped_ping.ticket_pings_disabled": "{login} (pings disabled for this ticket)",
   "skipped_ping.unassigned": "{login} (previously unassigned from this ticket)",
   "skipped_ping.unknown_user": "{login} (unknown Discord user)",

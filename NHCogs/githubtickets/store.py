@@ -1093,6 +1093,15 @@ class GitHubTicketsStore(SQLiteStore):
                 user_ids,
             )
 
+    async def record_review_request_ping(
+        self, ticket_id: int, user_id: int, sent_at: datetime
+    ) -> None:
+        """Remember a ping sent outside routing, which has no response deadline."""
+        async with self._lock:
+            await asyncio.to_thread(
+                self._record_review_request_ping_sync, ticket_id, user_id, sent_at
+            )
+
     async def create_ticket(self, new_ticket: NewTicket) -> Ticket:
         async with self._lock:
             return await asyncio.to_thread(self._create_ticket_sync, new_ticket)
@@ -4197,6 +4206,30 @@ class GitHubTicketsStore(SQLiteStore):
             sent_at=sent_at.astimezone(timezone.utc),
             response_deadline=response_deadline,
         )
+
+    def _record_review_request_ping_sync(
+        self, ticket_id: int, user_id: int, sent_at: datetime
+    ) -> None:
+        timestamp = _serialize_datetime(sent_at)
+        with self._db.connection() as connection, connection:
+            connection.execute(
+                """
+                UPDATE tickets SET ping_count = ping_count + 1
+                WHERE ticket_id = ? AND state IN ('open', 'claimed')
+                """,
+                (ticket_id,),
+            )
+            connection.execute(
+                """
+                INSERT INTO ticket_pings (
+                    ticket_id, sequence_number, target_user_id, presence_tier,
+                    automatic, sent_at, response_deadline
+                )
+                SELECT ticket_id, ping_count, ?, NULL, 0, ?, ? FROM tickets
+                WHERE ticket_id = ? AND state IN ('open', 'claimed')
+                """,
+                (user_id, timestamp, timestamp, ticket_id),
+            )
 
     def _settle_target_timeout_sync(
         self,
