@@ -1621,10 +1621,10 @@ class GitHubTicketsStore(SQLiteStore):
 
     async def lift_unassignment(
         self, ticket_id: int, user_id: int, requested_at: datetime
-    ) -> None:
+    ) -> bool:
         """Let a review request override an Unassign that happened before it."""
         async with self._lock:
-            await asyncio.to_thread(
+            return await asyncio.to_thread(
                 self._lift_unassignment_sync, ticket_id, user_id, requested_at
             )
 
@@ -4341,7 +4341,7 @@ class GitHubTicketsStore(SQLiteStore):
                 VALUES (?, ?, 'unassigned', ?)
                 ON CONFLICT (ticket_id, user_id) DO UPDATE
                 SET reason = excluded.reason, created_at = excluded.created_at
-                WHERE ticket_exclusions.reason = 'timed_out'
+                WHERE ticket_exclusions.reason IN ('timed_out', 'unassigned')
                 """,
                 (ticket_id, user_id, _serialize_datetime(excluded_at or updated_at)),
             )
@@ -4419,7 +4419,7 @@ class GitHubTicketsStore(SQLiteStore):
 
     def _lift_unassignment_sync(
         self, ticket_id: int, user_id: int, requested_at: datetime
-    ) -> None:
+    ) -> bool:
         with self._db.connection() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
@@ -4431,11 +4431,12 @@ class GitHubTicketsStore(SQLiteStore):
             ).fetchone()
             # GitHub reports whole seconds
             if row is None or _deserialize_datetime(row[0]).replace(microsecond=0) > requested_at:
-                return
+                return False
             connection.execute(
                 "DELETE FROM ticket_exclusions WHERE ticket_id = ? AND user_id = ?",
                 (ticket_id, user_id),
             )
+            return True
 
     def _list_exclusions_sync(self, ticket_id: int) -> tuple[TicketExclusion, ...]:
         with self._db.connection() as connection:

@@ -358,6 +358,79 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
                 await self._set_second(assigned=False, requested=False)
                 await self.poll(7)
 
+    async def test_known_request_renewed_in_one_poll_pings(self):
+        self._second_event("assigned", 3, "assign", by_other=True)
+        self._second_event("review_requested", 3, "request")
+        await self._set_second(assigned=True, requested=True)
+        await self.poll(3)
+        self._second_event("unassigned", 4, "unassign")
+        self._second_event("review_request_removed", 4, "withdraw")
+        self._second_event("review_requested", 5, "again")
+        await self._set_second(assigned=False, requested=True)
+        self.fail_pings = True
+        with self.assertLogs(self.mods.github_sync.log, level="ERROR"):
+            await self.poll(6)
+        self.fail_pings = False
+        await self.poll(7)
+        await self.poll(8)
+        self.assertEqual([uid for uid, _ in self.pings], [102, 102])
+
+    async def test_second_removal_is_not_undone_by_a_request_from_between(self):
+        for minute, kind, assigned, requested in (
+            (3, "assigned", True, False), (4, "unassigned", False, False),
+            (5, "assigned", True, False), (6, "review_requested", True, True),
+            (8, "unassigned", False, True),
+        ):
+            self._second_event(kind, minute, f"{kind}{minute}", by_other=kind == "assigned")
+            await self._set_second(assigned=assigned, requested=requested)
+            await self.poll(minute)
+        self.assertEqual(len(self.pings), 3)
+        self.assertIsNone((await self.store.get_ticket(self.ticket_id)).request(102))
+
+    async def test_assignment_and_request_during_pending_write_ping_once(self):
+        await self.store.enqueue_outbox(
+            guild_id=1, repository_id=77, pr_number=99,
+            repository_full_name=self.client.snapshot.repository_full_name,
+            operation=self.mods.models.GitHubOutboxOperation.REMOVE_ASSIGNEE,
+            payload="DevD", now=self.clock[0],
+        )
+        self._second_event("assigned", 3, "assign", by_other=True)
+        self._second_event("review_requested", 3, "request")
+        await self._set_second(assigned=True, requested=True)
+        await self.poll(3)
+        self.assertEqual(self.pings, [])
+        await self.sync.drain_outbox_once()
+        await self.poll(4)
+        await self.poll(5)
+        self.assertEqual(self.pings, [(102, "<@102> was directly requested for review")])
+
+    async def test_request_after_self_assignment_in_one_poll_pings(self):
+        self._second_event("assigned", 3, "old", by_other=True)
+        self._second_event("unassigned", 3, "removed")
+        self._second_event("assigned", 3, "self")
+        await self._set_second(assigned=True, requested=False)
+        await self.poll(3)
+        self.assertEqual(self.pings, [])
+        self._second_event("unassigned", 4, "left")
+        await self._set_second(assigned=False, requested=False)
+        await self.poll(4)
+        self._second_event("assigned", 5, "self-again")
+        self._second_event("review_requested", 6, "request")
+        await self._set_second(assigned=True, requested=True)
+        await self.poll(8)
+        self.assertEqual(self.pings, [(102, "<@102> was directly requested for review")])
+
+    async def test_review_before_first_progress_read_answers_the_assignment(self):
+        gh = self.mods.github_app
+        self._second_event("assigned", 3, "assign", by_other=True)
+        await self.coordinator.claim_from_github(
+            self.ticket_id, user_id=102, github_user=gh.GitHubUser(802, "DevB"), ping=True
+        )
+        self._second_event("reviewed", 4, "review", "approved")
+        await self._set_second(assigned=True, requested=False)
+        await self.poll(5)
+        self.assertEqual(self.pings, [])
+
     async def test_request_from_before_discord_unassign_does_not_undo_it(self):
         actor = await self.join_second()
         self.clock[0] = at(5)
