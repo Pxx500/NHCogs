@@ -16,6 +16,24 @@ You can use the message that opened the menu or write a new draft. Drafts are sh
 moderators only after you preview them and select **Submit**. Interactive menus and report
 drafts expire after 10 minutes of inactivity. Using `[p]privacy` leaves your draft unchanged.
 
+## Message reminders
+
+Reply to a server message with `[p]remindme <duration>`, for example `[p]remindme 3d`.
+Anyone can set up to 20 pending reminders. Use seconds, minutes, hours, days or weeks
+from one second to 365 days. You can combine units, for example `1h30m`.
+
+NHBot confirms the time, then replies to the original message in the same channel or
+thread and mentions only you. Everyone who can read the channel can see the reminder.
+No setup is needed. Pending reminders survive restarts and overdue reminders run when
+the bot comes back online. During a network or server outage NHBot retries at increasing
+intervals for a day, starting with a one-minute delay.
+
+Both you and NHBot need access to the channel, message history and permission to send
+messages there (Send Messages in Threads for threads). Delivery skips deleted messages,
+lost access, locked threads and servers where NHMisc is disabled. A reply can reopen
+an archived, unlocked thread.
+Deleting the command or its confirmation does not cancel the reminder.
+
 ## Installation
 
 ```ini

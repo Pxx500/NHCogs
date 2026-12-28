@@ -17,6 +17,7 @@ Depending on the feature, records may include Discord user, server, channel, mes
 | Verification and roles | Account age, membership, roles and CAPTCHA results to verify new members, manage access and restore roles when members rejoin |
 | Moderation and reports | Messages, attachments, reports, staff replies and notes, past names, warnings, restrictions and reasons for actions to investigate abuse, enforce rules and review appeals |
 | Community activity | Message and emoji counts, role assignments, achievements and awards to provide statistics and rewards |
+| Message reminders | Your Discord ID, server, channel, command and original message IDs, deadline and retry count to ping you in the same channel. Reminders do not store message content |
 | Custom commands and character messages | Responses, character names and avatars, published text, revisions and contributor details to manage shared content |
 | Review tickets | Linked GitHub account IDs and usernames, team memberships, organization invite requests, notification preferences, pull request details and assignments to coordinate access and reviews |
 | Diagnostics | Error logs, request timings and relevant Discord IDs to investigate failures and recover interrupted work |
@@ -58,6 +59,7 @@ NHCogs does not sell Discord data or send it to advertisers or data brokers.
 | --- | --- |
 | Spam checks, message cleanup and messages awaiting a scan | Up to 14 days for IDs, timestamps and comparison data. These records exclude message text and attachments |
 | Pending audit posts | Until Discord delivery is confirmed or the record expires after 24 hours. Posts already delivered to Discord are separate copies |
+| Message reminders | Until sent, skipped or retries end. Reminders can be set up to 365 days ahead. The automated deletion request also clears your pending reminders |
 | Moderation history | No automatic expiry. Staff use these records to enforce restrictions, investigate repeated abuse and review appeals |
 | Verification | NHBot keeps first joins observed live and completed group verification runs for 90 days. Verification outcomes and imported history have no automatic expiry. CAPTCHA images and answers last only for the active check |
 | Case attachments and image references | Local case files are removed during resolution cleanup. Copies in Discord can remain. Separately saved scam and false-positive samples have no automatic expiry and remain until explicitly removed |

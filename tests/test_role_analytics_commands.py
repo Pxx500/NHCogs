@@ -245,6 +245,8 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
             root = Path(directory)
             cog = self.make_cog()
             cog._activity_store = nhmisc.ActivityStore(root / "activity.sqlite")
+            cog._reminders = nhmisc.reminders.ReminderQueue(root / "reminders.sqlite")
+            cog._reminder_task = None
             cog._role_analytics_store = nhmisc.RoleAnalyticsStore(root / "roles.sqlite")
             cog._sticky_roles = nhmisc.StickyRoleStore(root / "sticky.sqlite")
             cog._achievement_store = nhmisc.AchievementStore(root / "achievements.sqlite")
@@ -261,6 +263,7 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
             stores = (
                 cog._activity_store, cog._role_analytics_store, cog._sticky_roles,
                 cog._achievement_store, cog._gate_increment_store, cog._bot_proxy_store,
+                cog._reminders,
             )
             try:
                 with self.assertRaisesRegex(RuntimeError, "test failure"):
@@ -296,6 +299,7 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
         cog._role_analytics_startup_task = None
         cog._role_analytics_daily_task = None
         cog._gate_increment_recovery_task = None
+        cog._reminder_task = None
         cog._unregister_achievement_commands = mock.Mock()
         cog._role_analytics = types.SimpleNamespace(
             cancel=mock.Mock(),
@@ -1181,6 +1185,7 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
             root = Path(directory)
             cog = object.__new__(nhmisc.NHMisc)
             cog._bot_proxy = None
+            cog._reminders = mock.AsyncMock()
             cog._bot_proxy_store = nhmisc.BotProxyStore(root / "bot_proxy.sqlite")
             cog._activity_store = nhmisc.ActivityStore(root / "activity.sqlite")
             cog._sticky_roles = nhmisc.StickyRoleStore(root / "sticky.sqlite")
@@ -1219,6 +1224,7 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(requester=requester):
                 cog = object.__new__(nhmisc.NHMisc)
                 cog._bot_proxy = mock.Mock(delete_user_data=mock.AsyncMock())
+                cog._reminders = mock.AsyncMock()
                 cog._bot_proxy_store = mock.Mock(delete_user_data=mock.AsyncMock())
                 cog._activity_store = mock.Mock(delete_user_everywhere=mock.AsyncMock())
                 cog._sticky_roles = mock.Mock(delete_user_everywhere=mock.AsyncMock())
@@ -1226,6 +1232,7 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
                 cog._achievement_store = mock.Mock(delete_user_everywhere=mock.AsyncMock())
                 cog._gate_increment_store = mock.Mock(redact_user_data=mock.AsyncMock())
                 await cog.red_delete_data_for_user(requester=requester, user_id=42)
+                cog._reminders.forget_user.assert_awaited_once_with(42)
                 cog._bot_proxy.delete_user_data.assert_awaited_once_with(42)
                 cog._bot_proxy_store.delete_user_data.assert_not_awaited()
 
