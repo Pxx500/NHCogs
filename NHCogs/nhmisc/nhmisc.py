@@ -39,6 +39,7 @@ from ..operational_errors import OperationalFailure, server_notice
 from ..operational_support import NHMISC_CONFIG_IDENTIFIER, OperationalSupport
 from ..ranked_donut_chart import OTHER_COLOR, SERIES_COLORS, render_ranked_donut_chart
 from ..role_hierarchy import require_role_below_member
+from . import reminders
 from .achievement_definitions import (
     SOLO_GATER_DEFINITION,
     SOLO_GATER_KEY,
@@ -721,6 +722,8 @@ class NHMisc(commands.Cog):
             forum_autopin_channel_ids=[],
         )
         self._operational_errors = support.operational_errors
+        self._reminders = reminders.ReminderQueue(cog_data_path(self) / "reminders.sqlite")
+        self._reminder_task: asyncio.Task | None = None
         self._bot_proxy_store = BotProxyStore(cog_data_path(self) / "bot_proxy.sqlite")
         self._bot_proxy = None
         self._voice_visits = VoiceChannelVisitTracker()
@@ -819,12 +822,14 @@ class NHMisc(commands.Cog):
             self._achievement_store,
             self._gate_increment_store,
             self._bot_proxy_store,
+            self._reminders,
         ):
             store.open()
             self._store_cleanup.push_async_callback(close_sqlite_async, store.close)
             await store.initialize()
         await self._recover_bot_proxy_sessions()
         self._register_achievement_commands()
+        self._reminder_task = asyncio.create_task(self._reminders.run(self), name="nhmisc-reminders")
         self._activity_task = asyncio.create_task(self._activity_midnight_loop())
         self._role_analytics_startup_task = asyncio.create_task(
             self._role_analytics_startup_reconcile()
@@ -950,6 +955,7 @@ class NHMisc(commands.Cog):
 
     def runtime_health_issues(self) -> tuple[str, ...]:
         required_tasks = (
+            (self._reminder_task, discord_text("nhmisc.reminder_task")),
             (self._activity_task, discord_text('nhmisc.activity_midnight_task')),
             (self._role_analytics_daily_task, discord_text('nhmisc.role_analytics_daily_task')),
         )
@@ -976,6 +982,7 @@ class NHMisc(commands.Cog):
             for task in (
                 *self._audit_log_tasks,
                 *self._achievement_reconciliation_runs,
+                self._reminder_task,
                 self._activity_task,
                 self._role_analytics_startup_task,
                 self._role_analytics_daily_task,
@@ -1006,6 +1013,7 @@ class NHMisc(commands.Cog):
                 await bot_proxy_shutdown
         finally:
             self._audit_log_tasks.clear()
+            self._reminder_task = None
             self._activity_task = None
             self._role_analytics_startup_task = None
             self._role_analytics_daily_task = None
@@ -1551,6 +1559,7 @@ class NHMisc(commands.Cog):
         else:
             await self._bot_proxy.delete_user_data(user_id)
         await self._activity_store.delete_user_everywhere(user_id)
+        await self._reminders.forget_user(user_id)
         await self._sticky_roles.delete_user_everywhere(user_id)
         await self._role_analytics_store.delete_user_everywhere(user_id)
         await self._achievement_store.delete_user_everywhere(user_id)
@@ -4973,6 +4982,16 @@ class NHMisc(commands.Cog):
             ),
             allowed_mentions=discord.AllowedMentions.none(),
         )
+
+    @commands.Cog.listener("on_guild_remove")
+    async def on_reminder_guild_remove(self, guild: discord.Guild) -> None:
+        await self._reminders.forget_guild(guild.id)
+
+    @commands.command(usage="<duration>")
+    @commands.guild_only()
+    @message_doc("nhmisc.help.remindme")
+    async def remindme(self, ctx: commands.Context, *, duration: str = "") -> None:
+        await reminders.schedule(ctx, self._reminders, duration)
 
     @commands.command(name=PRIVACY_COMMAND)
     @message_doc("nhmisc.help.privacy")

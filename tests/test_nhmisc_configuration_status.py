@@ -109,6 +109,7 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
         cog = types.SimpleNamespace(
             _activity_task=pending_task,
             _role_analytics_daily_task=stopped_task,
+            _reminder_task=pending_task,
         )
 
         try:

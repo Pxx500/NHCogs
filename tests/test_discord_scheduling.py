@@ -25,6 +25,7 @@ REST_METHODS = {
 REVIEWED = {
     # These callbacks run after admission, including checks immediately before send.
     "command_reply.py:send_private_reply.publish:ctx.send": 1,
+    "nhmisc/reminders.py:ReminderQueue._deliver.publish:live.send": 1,
     "consoledump/consoledump.py:ConsoleDump.console_dump.upload:ctx.send": 4,
     "editor_threads.py:_send_record_part.publish:channel.send": 1,
     "editor_threads.py:_edit_record.update:receipt.edit": 1,

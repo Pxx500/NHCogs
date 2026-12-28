@@ -1664,6 +1664,7 @@ class GateIncrementPrivacyTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             cog = object.__new__(nhmisc.NHMisc)
+            cog._reminders = mock.AsyncMock()
             cog._bot_proxy = None
             cog._bot_proxy_store = nhmisc.BotProxyStore(root / "bot_proxy.sqlite")
             cog._activity_store = nhmisc.ActivityStore(root / "activity.sqlite")
