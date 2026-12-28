@@ -11,6 +11,7 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import NamedTuple
 
+import aiohttp
 import discord
 from redbot.core import commands
 
@@ -24,7 +25,9 @@ log = logging.getLogger("red.NHMisc")
 MAX_PENDING = 20
 MAX_DAYS = 365
 RETRY_SECONDS = 60
-MAX_RETRIES = 3
+MAX_ERROR_RETRIES = 3
+# Six attempts in the first hour, then hourly through the first day.
+OUTAGE_RETRY_MINUTES = (1, 2, 4, 8, 15, 30) + (60,) * 23
 
 
 class Reminder(NamedTuple):
@@ -146,29 +149,35 @@ class ReminderQueue(SQLiteStore):
                 await asyncio.sleep(RETRY_SECONDS)
 
     async def _process(self, cog, item: Reminder):
+        delay = None
         try:
             await self._deliver(cog, item)
         except (discord.Forbidden, discord.NotFound):
             pass
         except discord.HTTPException as error:
             # Discord rejects a deleted reply target as an invalid message reference.
-            if error.status != HTTPStatus.BAD_REQUEST and await self._retry(item):
-                return
+            if error.status >= HTTPStatus.INTERNAL_SERVER_ERROR or error.status == HTTPStatus.TOO_MANY_REQUESTS:
+                delay = self._outage_delay(item)
+        except (OSError, aiohttp.ClientError, asyncio.TimeoutError, discord.RateLimited):
+            delay = self._outage_delay(item)
         except Exception:
             log.exception("Reminder delivery failed for command %s", item.command_id)
-            if await self._retry(item):
-                return
-        await finish_thread(self._execute, "DELETE FROM reminders WHERE command_id = ?", item.command_id)
-
-    async def _retry(self, item: Reminder) -> bool:
-        if item.retries >= MAX_RETRIES:
-            log.warning("Giving up on reminder %s after repeated delivery failures", item.command_id)
-            return False
+            if item.retries < MAX_ERROR_RETRIES:
+                delay = RETRY_SECONDS
+        if delay is None:
+            await finish_thread(self._execute, "DELETE FROM reminders WHERE command_id = ?", item.command_id)
+            return
         await finish_thread(
             self._execute, "UPDATE reminders SET due = ?, retries = retries + 1 WHERE command_id = ?",
-            int(time.time()) + RETRY_SECONDS, item.command_id,
+            int(time.time()) + delay, item.command_id,
         )
-        return True
+
+    @staticmethod
+    def _outage_delay(item: Reminder) -> int | None:
+        if item.retries >= len(OUTAGE_RETRY_MINUTES):
+            log.warning("Giving up on reminder %s after repeated delivery failures", item.command_id)
+            return None
+        return OUTAGE_RETRY_MINUTES[item.retries] * 60
 
     async def _deliver(self, cog, item: Reminder):
         bot = cog.bot

@@ -169,7 +169,9 @@ class ReminderTests(unittest.IsolatedAsyncioTestCase):
     async def test_server_outage_does_not_block_other_reminders(self):
         await self.queue.add(self.item)
         self.guild.unavailable = True
-        with self.assertLogs("red.NHMisc"), patch.object(reminders.discord, "NotFound", LookupError, create=True):
+        with patch.object(reminders.discord, "NotFound", LookupError, create=True), patch.object(
+            reminders.discord, "RateLimited", TimeoutError, create=True
+        ):
             await self.queue._process(self.cog, self.item)
         retry = self.queue._next()
         self.assertEqual(retry.retries, 1)
@@ -177,6 +179,27 @@ class ReminderTests(unittest.IsolatedAsyncioTestCase):
         earlier = self.item._replace(command_id=234)
         await self.queue.add(earlier)
         self.assertEqual(self.queue._next(), earlier)
+
+    async def test_recovers_after_a_long_outage_and_bounds_retries(self):
+        await self.queue.add(self.item)
+        self.guild.unavailable = True
+        with patch.object(reminders.discord, "NotFound", LookupError, create=True), patch.object(
+            reminders.discord, "RateLimited", TimeoutError, create=True
+        ):
+            for attempt in range(5):
+                item = self.queue._next()
+                self.assertEqual(item.retries, attempt)
+                await self.queue._process(self.cog, item)
+            self.guild.unavailable = False
+            await self.queue._process(self.cog, self.queue._next())
+            self.channel.send.assert_awaited_once()
+            self.assertIsNone(self.queue._next())
+            self.guild.unavailable = True
+            exhausted = self.item._replace(retries=len(reminders.OUTAGE_RETRY_MINUTES))
+            await self.queue.add(exhausted)
+            with self.assertLogs("red.NHMisc", level="WARNING"):
+                await self.queue._process(self.cog, exhausted)
+            self.assertIsNone(self.queue._next())
 
     async def test_worker_wakes_for_earlier_deadline_and_finishes_delivery_before_shutdown(self):
         later = self.item._replace(command_id=456, due=int(time.time()) + 3600)

@@ -25,11 +25,13 @@ from one second to 365 days. You can combine units, for example `1h30m`.
 NHBot confirms the time, then replies to the original message in the same channel or
 thread and mentions only you. Everyone who can read the channel can see the reminder.
 No setup is needed. Pending reminders survive restarts and overdue reminders run when
-the bot comes back online.
+the bot comes back online. During a network or server outage NHBot retries at increasing
+intervals for a day, starting with a one-minute delay.
 
 Both you and NHBot need access to the channel, message history and permission to send
 messages there (Send Messages in Threads for threads). Delivery skips deleted messages,
-lost access and locked threads. A reply can reopen an archived, unlocked thread.
+lost access, locked threads and servers where NHMisc is disabled. A reply can reopen
+an archived, unlocked thread.
 Deleting the command or its confirmation does not cancel the reminder.
 
 ## Installation
