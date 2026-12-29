@@ -174,7 +174,9 @@ Expiry checks the current case revision. A member who leaves with a server mute 
 
 ### Kicks and bans
 
-These commands require Manage Messages. The bot needs Kick Members or Ban Members for the corresponding action and must outrank the target when the target is a member. The invoking moderator must also outrank the target unless the moderator owns the guild or is a bot owner. Nobody can target themselves.
+These commands require Manage Messages. The bot needs Kick Members or Ban Members for the corresponding action and must outrank the target when the target is a member. The invoking moderator must also outrank the target unless the moderator owns the guild or is a bot owner. Nobody can target themselves, the server owner or this bot. If the moderator is the only target of a ban, kick, warning or mute (including voice restrictions), the bot replies with a random joke about that action. With multiple targets, the bot skips the moderator and reports the group result.
+
+If Red denies one of these commands to a member without Manage Messages, the bot uses the first ID or mention and any additional group targets to choose a reply. Targeting only yourself gets the same joke as a moderator. Targeting anyone else gets a joke about missing permissions. The bot sends at most one such denial per user every 10 seconds across these commands. It never looks up the targets or records a case for a denied command.
 
 The bot needs both Ban Members and View Audit Log to set or change a ban deadline with `[p]tempban` or `[p]duration`. Making a ban permanent and changing a mute deadline do not require audit access. Before lifting a ban automatically, the bot checks the audit log for an intervening unban. If it finds one, it leaves the possible replacement ban in place for review. If it loses audit access, it leaves the ban in place, reports the problem through the configured private error channel and retries after five minutes.
 

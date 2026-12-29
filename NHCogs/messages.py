@@ -23,6 +23,13 @@ def message(key: str, /, **fields: object) -> str:
     return template.format(**fields) if fields else template
 
 
+@cache
+def message_variants(prefix: str) -> tuple[str, ...]:
+    """Collect alternative replies under one catalog key."""
+    catalog, entry = prefix.split(".", 1)
+    return tuple(value for key, value in _catalog(catalog).items() if key.startswith(entry + "."))
+
+
 def with_problem_counts(text: str, problems: dict[str, int]) -> str:
     """Append a count for each problem that occurred. A clean result stays free of zeroes."""
     return " · ".join([text, *(message(key, count=count) for key, count in problems.items() if count)])

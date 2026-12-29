@@ -363,6 +363,33 @@ class SanctionTests(IsolatedAsyncioTestCase):
                                        action="kick", request_id="self")
         self.assertEqual(self.guild.kick.await_count, 2)
 
+    async def test_owner_gets_a_random_self_kick_reply_without_a_case(self):
+        self.ctx.bot = self.bot
+        self.ctx.channel = NS(id=22)
+        self.ctx.command = self.cog.kick
+        self.ctx.send = AsyncMock()
+        self.actor.id = 125000000000000021
+        self.guild.owner_id = self.actor.id
+        removal = self.module.removal_commands
+        replies = removal.message_variants("nhmoderation.cases.self_target.kick")
+        self.assertGreater(len(set(replies)), 1)
+        with patch.object(removal.random, "choice", return_value=replies[-1]) as choose:
+            await self.cog.kick.callback(self.cog, self.ctx, str(self.actor.id))
+            choose.assert_called_once_with(replies)
+        self.ctx.send.assert_awaited_once()
+        self.assertEqual(self.ctx.send.await_args.args, (replies[-1],))
+        self.guild.kick.assert_not_awaited()
+        self.assertEqual(await self.history.member_cases(10, self.actor.id, None), [])
+
+    async def test_service_keeps_the_standard_refusal_for_protected_targets(self):
+        for actor, target in (
+            (self.actor, self.actor), (self.actor, NS(id=self.guild.owner_id)),
+            (self.actor, self.me), (self.me, self.me),
+        ):
+            with self.assertRaises(self.service.Rejected) as refused:
+                await self.service.execute(guild=self.guild, actor=actor, target=target, action="kick", request_id="kick")
+            self.assertEqual(str(refused.exception), self.module.case_text("protected"))
+
     async def test_rejected_then_retried_and_uncertain_bans(self):
         rejected = self.module.discord.HTTPException()
         rejected.status = 403
