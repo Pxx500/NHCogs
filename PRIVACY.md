@@ -68,7 +68,7 @@ NHCogs does not sell Discord data or send it to advertisers or data brokers.
 | Review tickets | Closing a ticket removes local ticket content, participants and notification history. Location IDs and retry details can remain until Discord cleanup succeeds. Completion logs can remain on Discord |
 | Developer profiles | NHBot removes your profile and preferences when you clear the profile, request automated deletion or leave the server |
 | Custom commands and published messages | Content and versions remain until removed through the feature or through manual review |
-| Channel notices and reactions | Notice text and message IDs remain until cleared or the channel or server is removed. Reaction settings and flagged message IDs used to prevent duplicate alerts are cleared when the bot leaves the server |
+| Channel notices and reactions | Notice text and message IDs remain until cleared or the channel or server is removed. The bot prunes reaction alert IDs on startup and hourly once the post is 72 hours old. Pending repost checks keep the post and channel IDs, emoji, threshold and deadline until processed. Leaving the server clears these records and reaction settings |
 | Diagnostics | The console log buffer lasts up to 24 hours. Outgoing request diagnostics last up to 14 days and exclude message content, tokens and user IDs. Exported copies are separate |
 
 ## Your choices and data requests

@@ -214,6 +214,117 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(destination.send.await_args.args, ("🔁 10 people marked this message as a repost link",))
             reaction.users.assert_not_called()
 
+    async def _repost_world(self, module):
+        cog, ctx, guild, source = self._world(module)
+        guild.default_role = object()
+        guild.unavailable = False
+        cog.bot.get_guild = {guild.id: guild}.get
+        cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
+        author = SimpleNamespace(id=60, mention="<@60>", bot=False)
+        guild.get_member = {author.id: author}.get
+        staff = SimpleNamespace(id=21, send=mock.AsyncMock(), permissions_for=lambda _: _permissions(view_channel=False))
+        notices = SimpleNamespace(
+            id=22, guild=guild, name="reposts", mention="<#22>",
+            permissions_for=lambda _: SimpleNamespace(view_channel=True, send_messages=True),
+            send=mock.AsyncMock(return_value=SimpleNamespace(created_at=datetime.now(timezone.utc))),
+        )
+        guild.get_channel = {20: source, 21: staff, 22: notices}.get
+        settings = module.ReactionPresetSettings(
+            enabled=True, channels=frozenset({20}), alert_channel=21, alert_emoji="F", alert_threshold=1,
+            repost_emoji="R", repost_threshold=3,
+        )
+        await cog._update_reactions(10, lambda _: settings)
+        await cog.nhmod_reactions_alert_repost_channel.callback(cog, ctx, channel=notices)
+        event = SimpleNamespace(guild_id=10, channel_id=20, message_id=self.post_id, emoji="R", member=None, burst=False)
+        post = _Message(guild, source)
+        post.id, post.author, post.jump_url = self.post_id, author, f"https://discord.com/channels/10/20/{self.post_id}"
+        post.reactions = [SimpleNamespace(emoji="R", normal_count=4, me=True)]
+        source.fetch_message = mock.AsyncMock(return_value=post)
+        return cog, event, post, notices, staff
+
+    async def test_repost_notifies_once_and_escalates_after_restart_even_if_votes_disappear(self):
+        with loaded_nhmoderation() as module:
+            cog, event, post, notices, staff = await self._repost_world(module)
+            post.reactions[0].normal_count = 3
+            await cog.on_raw_reaction_add(event)
+            notices.send.assert_not_awaited()
+            post.reactions[0].normal_count = 4
+            await asyncio.gather(cog.on_raw_reaction_add(event), cog.on_raw_reaction_add(event))
+            notices.send.assert_awaited_once()
+            ping = notices.send.await_args
+            self.assertIn(post.author.mention, ping.args[0])
+            self.assertIn(post.jump_url, ping.args[0])
+            self.assertTrue(ping.kwargs["suppress_embeds"])
+            mentions = ping.kwargs["allowed_mentions"]
+            self.assertEqual(mentions.users, [post.author])
+            self.assertFalse(mentions.roles or mentions.everyone)
+            staff.send.assert_not_awaited()
+            restarted = module.NHModeration(cog.bot, _operational_support())
+            restarted._reaction_presets = await restarted._settings_store.load_reaction_presets()
+            await restarted.on_raw_reaction_add(event)
+            notices.send.assert_awaited_once()
+            deadline = notices.send.return_value.created_at.timestamp() + 3600
+            post.reactions.clear()
+            post.channel.fetch_message.reset_mock()
+            await module.reactions.process_reposts(restarted, deadline - 1)
+            post.channel.fetch_message.assert_not_awaited()
+            with mock.patch.object(module, "first_active_message_id", return_value=self.post_id + 1):
+                await module.reactions.process_reposts(restarted, deadline)
+                await module.reactions.process_reposts(restarted, deadline + 60)
+            staff.send.assert_awaited_once()
+            self.assertEqual(staff.send.await_args.args, (f"R 3 people marked this message as a repost {post.jump_url}",))
+            self.assertFalse(staff.send.await_args.kwargs["allowed_mentions"].users)
+            self.assertFalse(await restarted._repost_deadlines.guild(post.guild).all())
+
+    async def test_failed_post_check_and_public_staff_channel_retry_without_a_second_ping(self):
+        with loaded_nhmoderation() as module:
+            cog, event, post, notices, staff = await self._repost_world(module)
+            await cog.on_raw_reaction_add(event)
+            deadline = notices.send.return_value.created_at.timestamp() + 3600
+            cog.report_operational_error = mock.AsyncMock()
+            post.channel.fetch_message.side_effect = [OSError("offline"), post, post]
+            await module.reactions.process_reposts(cog, deadline)
+            cog.report_operational_error.assert_awaited_once()
+            staff.permissions_for = lambda _: _permissions(view_channel=True)
+            await module.reactions.process_reposts(cog, deadline + 300)
+            staff.send.assert_not_awaited()
+            staff.permissions_for = lambda _: _permissions(view_channel=False)
+            await module.reactions.process_reposts(cog, deadline + 600)
+            await cog.on_raw_reaction_add(event)
+            staff.send.assert_awaited_once()
+            notices.send.assert_awaited_once()
+
+    async def test_deleted_repost_drops_only_the_pending_repost(self):
+        with loaded_nhmoderation() as module:
+            cog, event, post, notices, staff = await self._repost_world(module)
+            await cog.on_raw_reaction_add(event)
+            post.reactions = [SimpleNamespace(emoji="F", normal_count=1, me=False)]
+            event.emoji = "F"
+            await cog.on_raw_reaction_add(event)
+            self.assertIn("flagged", staff.send.await_args.args[0])
+            post.channel.fetch_message.side_effect = module.discord.NotFound("gone")
+            await module.reactions.process_reposts(cog, notices.send.return_value.created_at.timestamp() + 3600)
+            staff.send.assert_awaited_once()
+            self.assertFalse(await cog._repost_deadlines.guild(post.guild).all())
+
+    async def test_unavailable_notice_goes_to_staff_without_leaking_a_private_post(self):
+        for failure in ("private", "unreachable", "rejected"):
+            with self.subTest(failure=failure), loaded_nhmoderation() as module:
+                cog, event, post, notices, staff = await self._repost_world(module)
+                if failure == "private":
+                    post.channel.permissions_for = lambda _: _permissions(view_channel=False)
+                elif failure == "unreachable":
+                    notices.permissions_for = lambda target, author=post.author: SimpleNamespace(
+                        view_channel=target is not author, send_messages=True,
+                    )
+                else:
+                    notices.send.side_effect = module.discord.HTTPException("cannot post")
+                await cog.on_raw_reaction_add(event)
+                if failure != "rejected":
+                    notices.send.assert_not_awaited()
+                staff.send.assert_awaited_once()
+                self.assertFalse(await cog._repost_deadlines.guild(post.guild).all())
+
     async def test_concurrent_reposts_and_flags_have_independent_alerts_after_restart(self):
         with loaded_nhmoderation() as module:
             subject, _, guild, channel = self._world(module)
@@ -644,11 +755,15 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(fields["Channels"], "1")
             self.assertEqual(fields["Emojis"], "1")
             self.assertNotIn("Channel permissions", fields)
-            self.assertIn("!nhmod reactions toggle [on|off]", fields["Commands"])
-            self.assertIn("!nhmod reactions channel", fields["Commands"])
-            self.assertIn("!nhmod reactions emoji", fields["Commands"])
-            for leaf in ("channel add", "channel remove", "emoji set", "emoji list", "emoji clear"):
-                self.assertEqual(fields["Commands"].count(f"!nhmod reactions {leaf}"), 1)
+            commands = "\n".join(
+                field.value for field in ctx.send.await_args.kwargs["embed"].fields if field.name.startswith("Commands")
+            )
+            self.assertIn("!nhmod reactions toggle [on|off]", commands)
+            self.assertIn("!nhmod reactions channel", commands)
+            self.assertIn("!nhmod reactions emoji", commands)
+            for leaf in ("channel add", "channel remove", "emoji set", "emoji list", "emoji clear",
+                         "alert repost-channel`", "alert repost-channel <channel|clear>"):
+                self.assertEqual(commands.count(f"!nhmod reactions {leaf}"), 1)
             self.assertFalse(ctx.send.await_args.kwargs["allowed_mentions"].everyone)
 
             ctx.command = module.NHModeration.nhmod_reactions_channel

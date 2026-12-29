@@ -163,6 +163,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 "nhmod_reactions_alert_threshold",
                 "nhmod_reactions_alert_emoji",
                 "nhmod_reactions_alert_repost",
+                "nhmod_reactions_alert_repost_channel",
                 "nhmod_reactions_alert_repost_threshold",
                 "nhmod_reactions_channel",
                 "nhmod_reactions_channel_add",
