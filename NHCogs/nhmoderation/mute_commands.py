@@ -53,6 +53,13 @@ def parse_duration(value: str) -> timedelta:
     return duration
 
 
+def deadline(duration, start):
+    try:
+        return (start + duration).timestamp() if duration is not None else None
+    except (ValueError, OverflowError, OSError) as error:
+        raise commands.BadArgument(text("invalid_duration")) from error
+
+
 def parse_mute_arguments(value: str) -> tuple[timedelta | None, str | None]:
     # Use Red's core duration grammar without loading the Mutes cog
     from redbot.core.commands.converter import TIME_RE  # noqa: PLC0415

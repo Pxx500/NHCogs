@@ -23,7 +23,7 @@ from .case_messages import text
 from .models import ROLE_SANCTIONS
 from .mute_commands import parse_duration
 from .mute_commands import text as mute_text
-from .removal_commands import resolve_member
+from .removal_commands import resolve_member, review_peers
 from .sanction_events import SanctionEvents
 
 log = logging.getLogger("red.NHModeration")
@@ -85,16 +85,22 @@ def _joined_at(member):
     return joined.timestamp() if joined else None
 
 
-async def check_hierarchy(bot, guild, actor, target):
+async def check_hierarchy(bot, guild, actor, target, confirmed_peers=frozenset()):
     if target.id in (actor.id, guild.me.id, guild.owner_id):
         raise SanctionRejected(text("protected"))
     if not hasattr(target, "top_role"):
+        if target.id in confirmed_peers:
+            raise SanctionRejected(text("hierarchy"))
         return
     if target.top_role >= guild.me.top_role:
         raise SanctionRejected(text("hierarchy"))
-    if (actor.id not in (guild.owner_id, guild.me.id)
-            and (not hasattr(actor, "top_role") or actor.top_role <= target.top_role)
-            and not await bot.is_owner(actor)):
+    if actor.id in (guild.owner_id, guild.me.id):
+        return
+    if not hasattr(actor, "top_role") or actor.top_role < target.top_role:
+        raise SanctionRejected(text("hierarchy"))
+    if actor.top_role == target.top_role and (
+        target.id not in confirmed_peers or not await bot.is_owner(actor)
+    ):
         raise SanctionRejected(text("hierarchy"))
 
 
@@ -329,7 +335,7 @@ class Sanctions:
 
     async def execute_with_action(
         self, *, guild, target, actor, action, request_id, reason=None, expires_at=None,
-        days=0, points=None, group_key=None, authorized=None,
+        days=0, points=None, group_key=None, authorized=None, confirmed_peers=frozenset(),
     ) -> tuple[int, str]:
         """Return the case number and the action actually recorded, including on replay."""
         if not self.enabled(guild.id):
@@ -340,7 +346,7 @@ class Sanctions:
                 return previous
             target = guild.get_member(target.id) or target
             actor = guild.get_member(actor.id) or actor
-            await check_hierarchy(self.cog.bot, guild, actor, target)
+            await check_hierarchy(self.cog.bot, guild, actor, target, confirmed_peers)
             if authorized is not None and (not authorized() or guild.get_member(target.id) is None):
                 raise SanctionRejected(text("denied"))
             decision = Decision(guild.id, request_id, target.id, actor.id, action, time(), reason, expires_at, points,
@@ -542,6 +548,7 @@ class Sanctions:
 
     async def warn_group(
         self, guild, actor, requests, group_key, reason, *, points=0, members_only=False, authorized=None,
+        confirmed_peers=frozenset(),
     ):
         if not self.enabled(guild.id):
             raise commands.UserFeedbackCheckFailure(text("not_ready"))
@@ -553,7 +560,8 @@ class Sanctions:
                 if member is None and members_only:
                     continue
                 await check_hierarchy(
-                    self.cog.bot, guild, guild.get_member(actor.id) or actor, member or discord.Object(id=target_id),
+                    self.cog.bot, guild, guild.get_member(actor.id) or actor,
+                    member or discord.Object(id=target_id), confirmed_peers,
                 )
             except commands.UserFeedbackCheckFailure:
                 continue
@@ -574,11 +582,17 @@ class Sanctions:
         active = {m["target_id"] for m in case["members"] if m["target_id"] and not m["lifted_event_id"]}
         if not target_ids or not active.issuperset(target_ids):
             raise commands.UserFeedbackCheckFailure(text("no_active"))
+        peers = await review_peers(self.cog, ctx, target_ids, case_number=number)
+        if peers is None:
+            return None, 0
         decisions = []
         now = time()
         for target_id in target_ids:
             member = await resolve_member(self.cog.bot, ctx.guild, target_id, priority=Priority.REPLY)
-            await check_hierarchy(self.cog.bot, ctx.guild, ctx.author, member or discord.Object(id=target_id))
+            await check_hierarchy(
+                self.cog.bot, ctx.guild, ctx.guild.get_member(ctx.author.id) or ctx.author,
+                member or discord.Object(id=target_id), peers,
+            )
             decisions.append(Decision(
                 ctx.guild.id, f"command:{ctx.message.id}:{target_id}", target_id, ctx.author.id, "unwarned",
                 now, reason, case_number=number, expected_revision=case["revision"],
@@ -591,12 +605,19 @@ class Sanctions:
         case = await self.cog.history.case_detail(ctx.guild.id, number)
         if not case or case["case_number"] != number or not case["target_id"]:
             raise commands.UserFeedbackCheckFailure(text("not_found"))
+        peers = await review_peers(self.cog, ctx, (case["target_id"],), case_number=number)
+        if peers is None:
+            return None
         async with self.lock(ctx.guild.id, case["target_id"]):
             current = await self.cog.history.case_detail(ctx.guild.id, number)
             if not current or current["status"] != "active":
                 raise commands.UserFeedbackCheckFailure(text("no_active"))
-            target = ctx.guild.get_member(current["target_id"]) or discord.Object(id=current["target_id"])
-            await check_hierarchy(self.cog.bot, ctx.guild, ctx.author, target)
+            if peers and current["revision"] != case["revision"]:
+                raise SanctionRejected(text("changed"))
+            member = await resolve_member(self.cog.bot, ctx.guild, current["target_id"])
+            target = member or discord.Object(id=current["target_id"])
+            actor = ctx.guild.get_member(ctx.author.id) or ctx.author
+            await check_hierarchy(self.cog.bot, ctx.guild, actor, target, peers)
             expires = None
             if action == "duration":
                 if current["action"] not in (*BAN_SCOPE, "smute", "voicemute"):
