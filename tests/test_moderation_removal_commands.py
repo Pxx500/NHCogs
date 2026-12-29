@@ -34,9 +34,9 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
     def settings(self):
         return self.store_class(self.path)
 
-    def context(self, *, private=False):
+    def context(self, *, private=False, author_id=30):
         role = object()
-        author = SimpleNamespace(id=30)
+        author = Mock(spec=self.module.discord.Member, id=author_id, bot=False)
         member = Mock(spec=self.module.discord.Member, id=FIRST)
         members = {member.id: member, author.id: author}
         channel = SimpleNamespace(
@@ -383,8 +383,9 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((call["action"], call["days"], call["reason"]), ("tempban", days, reason))
                 self.assertEqual(call["expires_at"], now.timestamp() + seconds)
 
-    async def group_context(self):
-        ctx = self.context(private=True)
+    async def group_context(self, *, private=True, author_id=30):
+        ctx = self.context(private=private, author_id=author_id)
+        ctx.message.created_at = datetime.now(timezone.utc)
         ctx.author.top_role = 8
         members = {uid: SimpleNamespace(id=uid, top_role=1) for uid in (FIRST, SECOND, THIRD)}
         members[ctx.author.id] = ctx.author
@@ -414,6 +415,58 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         await self.cog.history.initialize()
         self.cog.sanctions = self.module.Sanctions(self.cog)
         return ctx
+
+    async def test_public_self_target_replies(self):
+        await self.check_self_target_replies(private=False)
+
+    async def test_private_self_target_replies(self):
+        await self.check_self_target_replies(private=True)
+
+    async def check_self_target_replies(self, *, private):
+        ctx = await self.group_context(private=private, author_id=FIRST)
+        ctx.guild.kick = AsyncMock()
+        for name, action, suffix in (
+            ("ban", "ban", ""), ("tempban", "ban", " 1h"), ("massban", "ban", f" <@{FIRST}>"),
+            ("kick", "kick", ""), ("warn", "warning", ""), ("masswarn", "warning", f" {FIRST}"),
+            ("mute", "smute", f" {FIRST} 1h"), ("voicemute", "voicemute", " 1h"),
+            ("voiceban", "voiceban", ""),
+        ):
+            with self.subTest(private=private, command=name):
+                ctx.message.id += 1
+                ctx.send.reset_mock()
+                await self.invoke(name, ctx, f"{FIRST}{suffix} private reason")
+                ctx.send.assert_awaited_once()
+                replies = self.removal.message_variants(f"nhmoderation.cases.self_target.{action}")
+                self.assertIn(ctx.send.await_args.args[0], replies)
+                self.assertFalse(ctx.send.await_args.kwargs["allowed_mentions"].users)
+        self.assertEqual(await self.cog.history.member_cases(10, FIRST, None), [])
+        ctx.guild.ban.assert_not_awaited()
+        ctx.guild.kick.assert_not_awaited()
+
+    async def test_lifts_and_invalid_arguments_keep_their_normal_replies(self):
+        ctx = await self.group_context(author_id=FIRST)
+        with patch.object(self.removal.random, "choice") as choose:
+            for name in ("unban", "unmute", "voiceunmute", "voiceunban"):
+                with self.subTest(command=name):
+                    ctx.message.id += 1
+                    ctx.send.reset_mock()
+                    await self.invoke(name, ctx, str(FIRST))
+                    self.assertIn(self.module.case_text("protected"), ctx.send.await_args.args[0])
+            await self.invoke("tempban", ctx, f"{FIRST} invalid")
+            self.assertIn("?tempban", ctx.send.await_args.args[0])
+            choose.assert_not_called()
+
+    async def test_mixed_groups_skip_the_moderator_and_keep_the_summary(self):
+        ctx = await self.group_context(private=False, author_id=FIRST)
+        for name, key in (("masswarn", "nhmoderation.cases.group_result"), ("massban", "removal.massban_result")):
+            with self.subTest(command=name):
+                ctx.message.id += 1
+                ctx.send.reset_mock()
+                await self.invoke(name, ctx, f"{FIRST} {SECOND} private reason")
+                ctx.send.assert_awaited_once()
+                self.assertEqual(ctx.send.await_args.args, (self.module.users_message(key, 1, 2),))
+        self.assertEqual(await self.cog.history.member_cases(10, FIRST, None), [])
+        self.assertEqual(len(await self.cog.history.member_cases(10, SECOND, None)), 2)
 
     async def test_group_warning_commands_render_history_and_linked_unwarns(self):
         ctx = await self.group_context()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import re
+from collections.abc import Collection
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
@@ -19,7 +20,7 @@ from ..command_overview import (
 )
 from ..command_reply import send_private_reply, send_reply
 from ..discord_admission import Priority, for_bot
-from ..messages import message, users_message
+from ..messages import message, message_variants, users_message
 from ..operational_support import stored_user_id
 from .case_messages import pack
 from .mute_commands import parse_duration
@@ -128,6 +129,20 @@ async def _execute(ctx, execute, action: str, user_id: int, *, reason: str | Non
     )
 
 
+async def refuse_self_target(cog, ctx, action: str, targets: Collection[int]) -> bool:
+    """Handle a solo self-target before the command builds a failure summary."""
+    if len(targets) != 1 or ctx.author.id not in targets:
+        return False
+    if ctx.author.id == ctx.guild.me.id or not cog.sanctions.enabled(ctx.guild.id):
+        return False
+    if action not in {"ban", "tempban", "kick", "warning", "smute", "voicemute", "voiceban"}:
+        return False
+    pool = "ban" if action == "tempban" else action
+    replies = message_variants(f"nhmoderation.cases.self_target.{pool}")
+    await send_reply(ctx, random.choice(replies), allowed_mentions=discord.AllowedMentions.none())
+    return True
+
+
 async def run_removal(cog, ctx, action: str, user: str, arguments: str, *, duration: str | None = None) -> None:
     user_id = parse_user_id(user)
     expires_at = None
@@ -141,6 +156,8 @@ async def run_removal(cog, ctx, action: str, user: str, arguments: str, *, durat
     if action in {"ban", "tempban"}:
         default_days = await current_setting(cog, ctx.guild, "ban_days")
         days, reason = parse_ban_arguments(arguments, default_days)
+    if await refuse_self_target(cog, ctx, action, (user_id,)):
+        return
     await _execute(ctx, cog.sanctions.execute, action, user_id, reason=reason, days=days, expires_at=expires_at)
     await send_success(cog, ctx, action)
 
@@ -158,6 +175,8 @@ async def run_massban(cog, ctx, user: str, arguments: str) -> None:
     targets, arguments = parse_group_targets(user, arguments)
     default_days = await current_setting(cog, ctx.guild, "ban_days")
     days, reason = parse_ban_arguments(arguments, default_days)
+    if await refuse_self_target(cog, ctx, "ban", targets):
+        return
     failures = []
     converted = 0
     group_key = f"massban:{ctx.message.id}"

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import random
 import re
 import sqlite3
 from contextlib import asynccontextmanager
@@ -37,13 +36,6 @@ UNKNOWN_MEMBER = 10007
 NOT_IN_VOICE = 40032
 MAX_AUDIT_REASON = 512
 MAX_POINTS = (1 << 63) - 1
-SELF_TARGET_KEYS = (
-    "self_target.1",
-    "self_target.2",
-    "self_target.3",
-    "self_target.4",
-    "self_target.5",
-)
 
 
 def warning_arguments(arguments):
@@ -93,16 +85,8 @@ def _joined_at(member):
     return joined.timestamp() if joined else None
 
 
-def self_target_refusal():
-    return text(random.choice(SELF_TARGET_KEYS))
-
-
-async def check_hierarchy(bot, guild, actor, target, *, joke_on_self=False):
-    if target.id == guild.me.id:
-        raise SanctionRejected(text("protected"))
-    if target.id == actor.id:
-        raise SanctionRejected(self_target_refusal() if joke_on_self else text("protected"))
-    if target.id == guild.owner_id:
+async def check_hierarchy(bot, guild, actor, target):
+    if target.id in (actor.id, guild.me.id, guild.owner_id):
         raise SanctionRejected(text("protected"))
     if not hasattr(target, "top_role"):
         return
@@ -356,9 +340,7 @@ class Sanctions:
                 return previous
             target = guild.get_member(target.id) or target
             actor = guild.get_member(actor.id) or actor
-            await check_hierarchy(
-                self.cog.bot, guild, actor, target, joke_on_self=action not in LIFTS,
-            )
+            await check_hierarchy(self.cog.bot, guild, actor, target)
             if authorized is not None and (not authorized() or guild.get_member(target.id) is None):
                 raise SanctionRejected(text("denied"))
             decision = Decision(guild.id, request_id, target.id, actor.id, action, time(), reason, expires_at, points,
@@ -572,7 +554,6 @@ class Sanctions:
                     continue
                 await check_hierarchy(
                     self.cog.bot, guild, guild.get_member(actor.id) or actor, member or discord.Object(id=target_id),
-                    joke_on_self=True,
                 )
             except commands.UserFeedbackCheckFailure:
                 continue

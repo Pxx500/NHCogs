@@ -2564,6 +2564,8 @@ class NHModeration(commands.Cog):
         await self._execute_voice_sanction(ctx, member, "voiceunban", reason)
 
     async def _execute_voice_sanction(self, ctx, member, action, reason, *, expires_at=None) -> None:
+        if await removal_commands.refuse_self_target(self, ctx, action, (member.id,)):
+            return
         try:
             await self.sanctions.execute(
                 guild=ctx.guild, target=member, actor=ctx.author, action=action, reason=reason or None,
@@ -2585,6 +2587,8 @@ class NHModeration(commands.Cog):
         targets = {}
         for target in users:
             targets.setdefault(target if isinstance(target, int) else target.id, target)
+        if await removal_commands.refuse_self_target(self, ctx, action, targets):
+            return
         details = []
         succeeded = 0
         for target_id, target in targets.items():
@@ -2989,6 +2993,8 @@ class NHModeration(commands.Cog):
     async def warn(self, ctx: commands.Context, user: str, *, arguments: str = "") -> None:
         points, reason = warning_arguments(arguments)
         user_id = removal_commands.parse_user_id(user)
+        if await removal_commands.refuse_self_target(self, ctx, "warning", (user_id,)):
+            return
         target = await removal_commands.resolve_target(ctx, user_id, "warning")
         number = await self.sanctions.execute(
             guild=ctx.guild, target=target, actor=ctx.author, action="warning", reason=reason,
@@ -3009,6 +3015,8 @@ class NHModeration(commands.Cog):
     async def masswarn(self, ctx: commands.Context, user: str, *, arguments: str = "") -> None:
         targets, arguments = removal_commands.parse_group_targets(user, arguments)
         points, reason = warning_arguments(arguments)
+        if await removal_commands.refuse_self_target(self, ctx, "warning", targets):
+            return
         requests = {uid: f"command:{ctx.message.id}:{uid}" for uid in targets}
         number, count = await self.sanctions.warn_group(
             ctx.guild, ctx.author, requests, f"masswarn:{ctx.message.id}", reason, points=points,
