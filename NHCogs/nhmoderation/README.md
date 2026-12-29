@@ -174,7 +174,7 @@ Expiry checks the current case revision. A member who leaves with a server mute 
 
 ### Kicks and bans
 
-These commands require Manage Messages. The bot needs Kick Members or Ban Members for the corresponding action and must outrank the target when the target is a member. The invoking moderator must also outrank the target unless the moderator owns the guild or is a bot owner. Nobody can target themselves.
+These commands require Manage Messages. The bot needs Kick Members or Ban Members for the corresponding action and must outrank the target when the target is a member. The invoking moderator must also outrank the target unless the moderator owns the guild or is a bot owner. Nobody can target themselves, the server owner or this bot. A moderator who targets themselves with a punitive command such as `ban`, `kick`, `mute` or `warn` receives one of five refusal replies chosen at random. Targeting the server owner or the bot, and lifting a sanction on yourself, still uses the shared protected-target refusal.
 
 The bot needs both Ban Members and View Audit Log to set or change a ban deadline with `[p]tempban` or `[p]duration`. Making a ban permanent and changing a mute deadline do not require audit access. Before lifting a ban automatically, the bot checks the audit log for an intervening unban. If it finds one, it leaves the possible replacement ban in place for review. If it loses audit access, it leaves the ban in place, reports the problem through the configured private error channel and retries after five minutes.
 

@@ -2,6 +2,7 @@
 
 import asyncio
 import sqlite3
+import sys
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -358,10 +359,134 @@ class SanctionTests(IsolatedAsyncioTestCase):
         self.target.top_role = self.me.top_role
         with self.assertRaisesRegex(Exception, "outrank"):
             await self.execute("kick", "bot-limit")
-        with self.assertRaisesRegex(Exception, "yourself"):
+        with self.assertRaises(self.service.Rejected) as refused:
             await self.service.execute(guild=self.guild, target=self.actor, actor=self.actor,
                                        action="kick", request_id="self")
+        self.assertIn(str(refused.exception), self.self_target_replies())
         self.assertEqual(self.guild.kick.await_count, 2)
+
+    def self_target_replies(self):
+        return tuple(self.module.case_messages.text(f"self_target.{index}") for index in range(1, 6))
+
+    async def test_self_target_refusals_use_random_replies_without_recording_a_case(self):
+        replies = self.self_target_replies()
+        self.assertEqual(replies, (
+            "I cannot let you do that, self-harm is bad 😔",
+            "You can't ban yourself, believe me, I checked",
+            "Self-ban denied, please stay, the server needs you... probably",
+            "Nope, if you want out you'll have to leave the old-fashioned way",
+            "Banning yourself is against the rules, ironically",
+        ))
+        sanctions = sys.modules["NHCogs.nhmoderation.sanctions"]
+        owner = NS(id=20, top_role=20)
+        self.guild.get_member = {21: self.actor, 42: self.target, 99: self.me, 20: owner}.get
+        self.guild.owner_id = 20
+        protected = self.module.case_messages.text("protected")
+        with patch.object(sanctions.random, "choice", side_effect=lambda choices: choices[2]) as choose:
+            for action in ("ban", "kick", "warning", "smute", "voicemute", "voiceban", "tempban"):
+                with self.subTest(action=action):
+                    with self.assertRaises(self.service.Rejected) as refused:
+                        await self.service.execute(
+                            guild=self.guild, target=self.actor, actor=self.actor,
+                            action=action, request_id=f"self:{action}",
+                        )
+                    self.assertEqual(str(refused.exception), replies[2])
+                    choose.assert_called_with(sanctions.SELF_TARGET_KEYS)
+        self.guild.ban.assert_not_awaited()
+        self.guild.kick.assert_not_awaited()
+        self.target.add_roles.assert_not_awaited()
+        self.assertFalse(await self.history.member_cases(10, 21, None))
+        self.assertFalse(self.service.ledger.pending_operations(10, 21))
+
+        self.guild.owner_id = self.actor.id
+        with self.assertRaises(self.service.Rejected) as refused:
+            await self.service.execute(
+                guild=self.guild, target=self.actor, actor=self.actor, action="ban", request_id="self-owner",
+            )
+        self.assertIn(str(refused.exception), replies)
+        self.guild.owner_id = 20
+
+        for target, request_id in ((owner, "owner"), (self.me, "bot")):
+            with self.subTest(target=request_id):
+                with self.assertRaises(self.service.Rejected) as refused:
+                    await self.service.execute(
+                        guild=self.guild, target=target, actor=self.actor, action="ban", request_id=request_id,
+                    )
+                self.assertEqual(str(refused.exception), protected)
+
+        with self.assertRaises(self.service.Rejected) as refused:
+            await self.service.execute(
+                guild=self.guild, target=self.me, actor=self.me, action="ban", request_id="bot-self",
+            )
+        self.assertEqual(str(refused.exception), protected)
+
+        for action in ("unban", "sunmute", "voiceunmute", "voiceunban"):
+            with self.subTest(action=action):
+                with self.assertRaises(self.service.Rejected) as refused:
+                    await self.service.execute(
+                        guild=self.guild, target=self.actor, actor=self.actor,
+                        action=action, request_id=f"lift:{action}",
+                    )
+                self.assertEqual(str(refused.exception), protected)
+
+        keys = {self.actor.id: "masswarn-self", self.target.id: "masswarn-other"}
+        number, count = await self.service.warn_group(self.guild, self.actor, keys, "masswarn", "Spam")
+        self.assertEqual(count, 1)
+        self.assertIsNone((await self.history.case_detail(10, number))["target_id"])
+        self.assertEqual(
+            [row["target_id"] for row in self.service.ledger.active(10, "warning")],
+            [self.target.id],
+        )
+
+        moderator = NS(id=22, top_role=8)
+        self.guild.get_member = {21: self.actor, 22: moderator, 42: self.target, 99: self.me, 20: owner}.get
+        own_warning = await self.service.execute(
+            guild=self.guild, target=self.actor, actor=moderator, action="warning", request_id="warn-self",
+        )
+        with self.assertRaises(self.service.Rejected) as refused:
+            await self.service.amend(self.ctx, own_warning, "unwarned", None)
+        self.assertEqual(str(refused.exception), protected)
+        self.assertEqual((await self.history.case_detail(10, own_warning))["status"], "active")
+
+    async def test_self_target_command_replies_follow_the_shared_check(self):
+        replies = self.self_target_replies()
+        protected = self.module.case_messages.text("protected")
+        actor_id, owner_id, bot_id = 125000000000000021, 125000000000000020, 125000000000000099
+        self.actor.id = actor_id
+        self.me.id = bot_id
+        owner = NS(id=owner_id, top_role=20)
+        self.guild.owner_id = owner_id
+        self.guild.me = self.me
+        members = {actor_id: self.actor, 42: self.target, bot_id: self.me, owner_id: owner}
+        self.guild.get_member = members.get
+        self.bot.get_user = members.get
+        defaults = {"ban_days": 0, "ban_replies": [], "voiceban_replies": []}
+        self.cog.config = NS(guild=lambda guild: NS(
+            get_raw=AsyncMock(side_effect=lambda key, default=None: defaults.get(key, default if default is not None else 52)),
+        ))
+        self.ctx.bot = self.bot
+        self.ctx.channel = NS(id=22)
+        self.ctx.send = AsyncMock()
+        sanctions = sys.modules["NHCogs.nhmoderation.sanctions"]
+        send_reply = sys.modules["NHCogs.command_reply"].send_reply
+
+        async def invoke(name, *arguments):
+            self.ctx.send.reset_mock()
+            with self.assertRaises(self.service.Rejected) as refused:
+                await getattr(self.module.NHModeration, name).callback(self.cog, self.ctx, *arguments)
+            await send_reply(self.ctx, str(refused.exception))
+            return self.ctx.send.await_args.args[0]
+
+        with patch.object(sanctions.random, "choice", side_effect=lambda choices: choices[0]):
+            self.assertEqual(await invoke("ban", str(actor_id)), replies[0])
+            self.assertEqual(await invoke("kick", str(actor_id)), replies[0])
+            self.assertEqual(await invoke("warn", str(actor_id)), replies[0])
+        self.assertEqual(await invoke("ban", str(owner_id)), protected)
+        self.assertEqual(await invoke("ban", str(bot_id)), protected)
+        self.assertEqual(await invoke("unban", str(actor_id)), protected)
+        self.guild.ban.assert_not_awaited()
+        self.guild.kick.assert_not_awaited()
+        self.assertFalse(await self.history.member_cases(10, actor_id, None))
 
     async def test_rejected_then_retried_and_uncertain_bans(self):
         rejected = self.module.discord.HTTPException()
