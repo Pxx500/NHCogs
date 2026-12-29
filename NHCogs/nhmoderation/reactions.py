@@ -2,19 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from http import HTTPStatus
+from time import time
 
+import aiohttp
 import discord
 from emoji import emoji_list
 from redbot.core import commands
 
+from NHCogs.command_reply import channel_is_private
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as catalog_text
 
+from .removal_commands import resolve_member
+
 log = logging.getLogger("red.NHModeration")
 MAX_PRESET_REACTIONS = 20
+REPOST_GRACE_SECONDS = 3600
+REPOST_RETRY_SECONDS = 300
 _UNKNOWN_EMOJI = 10014
 _CUSTOM_EMOJI = re.compile(r"<a?:[A-Za-z0-9_]+:([0-9]+)>")
 
@@ -138,3 +146,99 @@ async def _read_voter_page(users, voters):
         if not user.bot:
             voters.add(user.id)
     return True
+
+
+async def warn_repost_author(cog, guild, settings, message):
+    channel_id = await cog.config.guild(guild).repost_notice_channel()
+    if not channel_id or channel_id == settings.alert_channel or message.author.bot or message.webhook_id:
+        return False
+    channel = guild.get_channel(channel_id)
+    if channel is None or channel_is_private(guild, message.channel):
+        return False
+    try:
+        author = await resolve_member(cog.bot, guild, message.author.id, priority=Priority.REPLY)
+    except commands.UserFeedbackCheckFailure:
+        return False
+    if author is None:
+        return False
+    return await for_bot(cog.bot).run_message(
+        Priority.REPLY, channel_id, _send_repost_notice, cog, guild, settings, message, channel, author=author,
+    )
+
+
+async def _send_repost_notice(cog, guild, settings, message, channel, *, author):
+    pending = cog._repost_deadlines.guild(guild)
+    if await pending.get_raw(message.id, default=None):
+        return True
+    # Reserve the deadline before the ping so a restart cannot repeat it
+    record = {
+        "channel": message.channel.id, "due": time() + REPOST_GRACE_SECONDS,
+        "emoji": settings.repost_emoji, "threshold": settings.repost_threshold,
+    }
+    await pending.set_raw(message.id, value=record)
+    author = guild.get_member(author.id) or author
+    staff = guild.get_channel(settings.alert_channel)
+    source = guild.get_channel(message.channel.id)
+    if (cog._reaction_presets.get(guild.id) == settings
+            and await cog.config.guild(guild).repost_notice_channel() == channel.id
+            and guild.get_channel(channel.id) is channel
+            and staff and channel_is_private(guild, staff)
+            and source and not channel_is_private(guild, source)
+            and source.permissions_for(author).view_channel and channel.permissions_for(author).view_channel
+            and channel.permissions_for(guild.me).send_messages):
+        content = catalog_text("nhmoderation.repost_notice", author=author.mention, jump_url=message.jump_url)
+        try:
+            sent = await channel.send(
+                content, suppress_embeds=True,
+                allowed_mentions=discord.AllowedMentions(users=[author], roles=False, everyone=False, replied_user=False),
+            )
+        except (discord.HTTPException, discord.RateLimited, OSError, aiohttp.ClientError, asyncio.TimeoutError):
+            log.warning("Could not notify repost author for message %s", message.id)
+        else:
+            record["due"] = sent.created_at.timestamp() + REPOST_GRACE_SECONDS
+            await pending.set_raw(message.id, value=record)
+            return True
+    await pending.clear_raw(message.id)
+    return False
+
+
+async def process_reposts(cog, now):
+    """Check only the original post at expiry, regardless of its current reactions or age."""
+    for guild_id, posts in (await cog._repost_deadlines.all_guilds()).items():
+        guild = cog.bot.get_guild(guild_id)
+        if not guild or guild.unavailable:
+            continue
+        pending = cog._repost_deadlines.guild(guild)
+        for key, record in posts.items():
+            if record["due"] > now:
+                continue
+            try:
+                if await _deliver_repost(cog, guild, int(key), record):
+                    await pending.clear_raw(key)
+                    continue
+            except Exception as error:
+                await cog.report_operational_error(
+                    guild_id=guild.id, action="send delayed repost alert", error=error,
+                    channel_id=record["channel"], message_id=int(key),
+                )
+            if await pending.get_raw(key, default=None) == record:
+                await pending.set_raw(key, "due", value=now + REPOST_RETRY_SECONDS)
+
+
+async def _deliver_repost(cog, guild, message_id, record):
+    settings = cog._reaction_presets.get(guild.id)
+    if (not settings or not settings.enabled or not settings.repost_emoji or not settings.alert_channel
+            or record["channel"] not in settings.channels or await cog.bot.cog_disabled_in_guild(cog, guild)):
+        return True
+    source = guild.get_channel(record["channel"])
+    if source is None:
+        return True
+    gate = for_bot(cog.bot)
+    try:
+        message = await gate.run(Priority.BACKGROUND, source.fetch_message, message_id)
+    except discord.NotFound:
+        return True
+    return await gate.run_message(
+        Priority.REPLY, settings.alert_channel, cog._publish_reaction_alert,
+        guild, settings, message, repost=True, delayed=record,
+    )

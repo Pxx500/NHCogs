@@ -466,9 +466,11 @@ Paste up to 20 different emoji together or separated by spaces. You can mix Unic
 | `[p]nhmod reactions channel` | List channels and channel commands |
 | `[p]nhmod reactions channel add <channel or ID>` | Add a text channel |
 | `[p]nhmod reactions channel remove <channel or ID>` | Remove a channel, including a deleted channel by ID |
-| `[p]nhmod reactions alert` | Show alert thresholds and commands. Private channels also show the destination, flag emoji and repost emoji |
+| `[p]nhmod reactions alert` | Show alert thresholds and commands. Private channels also show both destinations, the flag emoji and the repost emoji |
 | `[p]nhmod reactions alert channel <channel\|clear>` | In a private channel, choose a private text channel for alerts or use `clear` to turn them off |
 | `[p]nhmod reactions alert threshold [count]` | Show or set the number of people needed for a flag alert (minimum 1, default 10) |
+| `[p]nhmod reactions alert repost-channel` | Show the author notification channel and how to change it |
+| `[p]nhmod reactions alert repost-channel <channel\|clear>` | Ping repost authors in a separate text channel or use `clear` for immediate moderator alerts |
 | `[p]nhmod reactions alert repost-threshold [count]` | Show or set the number of people needed for a repost alert (minimum 1, default 10) |
 | `[p]nhmod reactions alert emoji <emoji>` | Choose one Unicode or server emoji that flags a message |
 | `[p]nhmod reactions alert repost <emoji\|clear>` | Choose a different Unicode or server emoji for reposts or use `clear` to turn off repost alerts |
@@ -485,9 +487,13 @@ To flag posts for review, choose an alert channel and a flag emoji. For example,
 
 To let members report a repost, run `[p]nhmod reactions alert repost 🔁`. Repost alerts are off until you choose an emoji. By default, 10 repost reactions trigger an alert in the same private channel. Use `[p]nhmod reactions alert repost-threshold 5` to change this to five reactions. To have the bot add 🔁 to new posts, include it in the full list you pass to `[p]nhmod reactions emoji set`.
 
+To give authors an hour to remove reposts, run `[p]nhmod reactions alert repost-channel #repost-notices`. Everyone in that channel can see the author mention and link to the original post. The bot pings only the author. If no channel is configured, the source is private, or the bot cannot notify the author, the alert goes straight to the private moderator channel.
+
+The hour starts when the notice is sent and survives restarts. If the post still exists after an hour, the bot sends the original alert without pinging moderators, even if reactions have been removed. Deleting the post prevents the alert. The bot does not delete the post or punish the author. Flag alerts remain immediate.
+
 Both thresholds use Discord's normal reaction count for the selected emoji. The bot excludes its own reaction when present, so a threshold of 10 requires 11 normal reactions on a post it seeded. Super reactions do not count. Normal reactions from other bots can contribute because automatic alerts skip the lookup of individual accounts.
 
-The bot counts flags and reposts separately for 72 hours after a post is published. Each post can trigger one alert of each type, even across restarts. The bot checks the age from the message ID before fetching the post. It removes expired alert records on startup and once an hour. After cleanup, use `[p]warnflags <message_link>` with the original post link to review flags. Repost alerts only notify moderators.
+The bot counts flags and reposts separately for 72 hours after a post is published. Each post can trigger one alert of each type, even across restarts. The bot checks the age from the message ID before fetching the post. It removes expired alert records on startup and once an hour. After cleanup, use `[p]warnflags <message_link>` with the original post link to review flags. A repost that reaches the threshold just before the cutoff still gets the full hour.
 
 With moderation cases active, moderators with Manage Messages can review flag alerts in the configured private alert channel. **Mark as valid** records the reviewer on the alert and closes it. **Mark as false positive** also opens a private preview of the members, post and reason. Choose **Warn all** within 10 minutes or **Skip warnings** to leave just the verdict. The review buttons work across restarts.
 

@@ -74,6 +74,26 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
     def last_sanction(self):
         return self.cog.sanctions.execute.await_args.kwargs
 
+    async def test_repost_notice_channel_read_set_and_clear(self):
+        ctx = self.context()
+        self.cog._reaction_presets = {}
+        self.cog.config = self.settings().namespace("NHModeration", guild_defaults={"repost_notice_channel": None})
+        channel = Mock(spec=self.module.discord.TextChannel, id=SECOND, guild=ctx.guild, mention=f"<#{SECOND}>")
+        channel.name = "reposts"
+        channel.permissions_for.return_value = SimpleNamespace(view_channel=True, send_messages=True)
+        ctx.guild.me = object()
+        ctx.guild.get_channel = {SECOND: channel}.get
+        command = "nhmod_reactions_alert_repost_channel"
+        await self.invoke(command, ctx)
+        self.assertIn("?nhmod reactions alert repost-channel <channel|clear>", ctx.send.await_args.args[0])
+        await self.invoke(command, ctx, channel.mention)
+        self.assertEqual(await self.cog.config.guild(ctx.guild).repost_notice_channel(), SECOND)
+        self.assertFalse(ctx.send.await_args.kwargs["allowed_mentions"].users)
+        await self.invoke(command, ctx)
+        self.assertIn("#reposts", ctx.send.await_args.args[0])
+        await self.invoke(command, ctx, "clear")
+        self.assertIsNone(await self.cog.config.guild(ctx.guild).repost_notice_channel())
+
     async def test_repost_command_parses_one_emoji_and_shows_usage_when_missing(self):
         ctx = self.context(private=True)
         self.cog._reaction_presets = {}
