@@ -23,7 +23,7 @@ from .case_messages import text
 from .models import ROLE_SANCTIONS
 from .mute_commands import parse_duration
 from .mute_commands import text as mute_text
-from .removal_commands import resolve_member
+from .removal_commands import resolve_member, review_peers
 from .sanction_events import SanctionEvents
 
 log = logging.getLogger("red.NHModeration")
@@ -582,11 +582,17 @@ class Sanctions:
         active = {m["target_id"] for m in case["members"] if m["target_id"] and not m["lifted_event_id"]}
         if not target_ids or not active.issuperset(target_ids):
             raise commands.UserFeedbackCheckFailure(text("no_active"))
+        peers = await review_peers(self.cog, ctx, target_ids, case_number=number)
+        if peers is None:
+            return None, 0
         decisions = []
         now = time()
         for target_id in target_ids:
             member = await resolve_member(self.cog.bot, ctx.guild, target_id, priority=Priority.REPLY)
-            await check_hierarchy(self.cog.bot, ctx.guild, ctx.author, member or discord.Object(id=target_id))
+            await check_hierarchy(
+                self.cog.bot, ctx.guild, ctx.guild.get_member(ctx.author.id) or ctx.author,
+                member or discord.Object(id=target_id), peers,
+            )
             decisions.append(Decision(
                 ctx.guild.id, f"command:{ctx.message.id}:{target_id}", target_id, ctx.author.id, "unwarned",
                 now, reason, case_number=number, expected_revision=case["revision"],
@@ -599,12 +605,19 @@ class Sanctions:
         case = await self.cog.history.case_detail(ctx.guild.id, number)
         if not case or case["case_number"] != number or not case["target_id"]:
             raise commands.UserFeedbackCheckFailure(text("not_found"))
+        peers = await review_peers(self.cog, ctx, (case["target_id"],), case_number=number)
+        if peers is None:
+            return None
         async with self.lock(ctx.guild.id, case["target_id"]):
             current = await self.cog.history.case_detail(ctx.guild.id, number)
             if not current or current["status"] != "active":
                 raise commands.UserFeedbackCheckFailure(text("no_active"))
-            target = ctx.guild.get_member(current["target_id"]) or discord.Object(id=current["target_id"])
-            await check_hierarchy(self.cog.bot, ctx.guild, ctx.author, target)
+            if peers and current["revision"] != case["revision"]:
+                raise SanctionRejected(text("changed"))
+            member = await resolve_member(self.cog.bot, ctx.guild, current["target_id"])
+            target = member or discord.Object(id=current["target_id"])
+            actor = ctx.guild.get_member(ctx.author.id) or ctx.author
+            await check_hierarchy(self.cog.bot, ctx.guild, actor, target, peers)
             expires = None
             if action == "duration":
                 if current["action"] not in (*BAN_SCOPE, "smute", "voicemute"):

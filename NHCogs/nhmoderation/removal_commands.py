@@ -182,12 +182,15 @@ class PeerConfirmation(discord.ui.View):
             button.callback = callback
             self.add_item(button)
 
-    async def ask(self, targets):
+    async def ask(self, targets, case_number):
         ctx = self.ctx
         command = ctx.clean_prefix + ctx.command.qualified_name
-        mentions = " ".join(f"<@{uid}>" for uid in targets)
-        key = "peer_prompt" if len(targets) == 1 else "peer_group_prompt"
-        prompt = case_text(key, command=command, targets=mentions)
+        if case_number is not None:
+            prompt = case_text("peer_case_prompt", command=command, number=case_number)
+        else:
+            mentions = " ".join(f"<@{uid}>" for uid in targets)
+            key = "peer_prompt" if len(targets) == 1 else "peer_group_prompt"
+            prompt = case_text(key, command=command, targets=mentions)
         if len(prompt) > MESSAGE_LIMIT:
             raise commands.UserFeedbackCheckFailure(case_text("peer_too_many"))
         reply = await send_reply(ctx, prompt, view=self, allowed_mentions=discord.AllowedMentions.none())
@@ -229,9 +232,13 @@ async def review_targets(cog, ctx, targets: Collection[int]) -> frozenset[int] |
     """Return the peers approved for this command, or None to stop the whole command."""
     if await refuse_self_target(cog, ctx, targets):
         return None
+    return await review_peers(cog, ctx, targets)
+
+
+async def review_peers(cog, ctx, targets, *, case_number=None):
     guild = ctx.guild
-    if (ctx.command.qualified_name not in REFUSAL_POOLS or not await ctx.bot.is_owner(ctx.author)
-            or ctx.author.id == guild.owner_id or ctx.author.top_role >= guild.me.top_role):
+    if (not await cog.bot.is_owner(ctx.author) or ctx.author.id == guild.owner_id
+            or ctx.author.top_role >= guild.me.top_role):
         return frozenset()
     peers = []
     for uid in targets:
@@ -249,7 +256,7 @@ async def review_targets(cog, ctx, targets: Collection[int]) -> frozenset[int] |
     if not peers:
         return frozenset()
 
-    if not await PeerConfirmation(ctx).ask(targets):
+    if not await PeerConfirmation(ctx).ask(targets, case_number):
         return None
 
     actor = guild.get_member(ctx.author.id)
@@ -258,6 +265,8 @@ async def review_targets(cog, ctx, targets: Collection[int]) -> frozenset[int] |
             or ctx.bot.get_cog("NHModeration") is not cog or not actor or not channel
             or not channel.permissions_for(actor).manage_messages or not await ctx.bot.is_owner(actor)):
         raise commands.UserFeedbackCheckFailure(message("shared.command_feedback.denied"))
+    if ctx.command.qualified_name == "duration":
+        cog._require_private_channel(ctx)
     return frozenset(peers)
 
 

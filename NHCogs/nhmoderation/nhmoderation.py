@@ -3078,8 +3078,10 @@ class NHModeration(commands.Cog):
                 targets = [removal_commands.parse_user_id(parts[0])]
             _, count = await self.sanctions.unwarn_group(ctx, number, targets, parts[1] if len(parts) > 1 else None)
         else:
-            await self.sanctions.amend(ctx, number, "unwarned", reason.strip() or None)
-            count = 1
+            result = await self.sanctions.amend(ctx, number, "unwarned", reason.strip() or None)
+            count = int(result is not None)
+        if not count:
+            return
         reply = case_text("revoked") if count == 1 else case_text("group_revoked", count=count)
         await send_reply(ctx, reply, allowed_mentions=discord.AllowedMentions.none())
 
@@ -3090,6 +3092,8 @@ class NHModeration(commands.Cog):
     async def duration(self, ctx: commands.Context, case_id: str, duration: str, *, reason: str = "") -> None:
         self._require_private_channel(ctx)
         number = await self.sanctions.amend(ctx, _case_number(case_id), "duration", reason.strip() or None, duration)
+        if number is None:
+            return
         await send_private_reply(
             ctx, case_text("duration_saved", number=number), allowed_mentions=discord.AllowedMentions.none(),
         )

@@ -50,6 +50,7 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
             fetch_member=AsyncMock(), unavailable=False, get_channel_or_thread={channel.id: channel}.get,
         )
         bot = SimpleNamespace(get_guild={guild.id: guild}.get, is_owner=AsyncMock(return_value=False))
+        self.cog.bot = bot
         return SimpleNamespace(
             bot=bot, guild=guild, channel=channel, author=author, clean_prefix="?",
             message=SimpleNamespace(id=100, attachments=[], reference=None), send=AsyncMock(),
@@ -571,6 +572,43 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.send.await_count, 2)
         ctx.guild.ban.assert_not_awaited()
         self.assertEqual(await self.cog.history.pending_publications(), [])
+
+    async def test_peer_case_changes_require_confirmation_without_disclosing_the_target(self):
+        ctx = await self.peer_context()
+        ctx.channel.permissions_for = lambda member: SimpleNamespace(
+            view_channel=member is ctx.author, manage_messages=member is ctx.author,
+        )
+        accept = True
+        prompts = []
+
+        async def answer(content, **kwargs):
+            if "view" not in kwargs:
+                return
+            view = kwargs["view"]
+            prompts.append(content)
+            click = self.button_click(ctx, ctx.author)
+            self.assertTrue(await view.interaction_check(click))
+            await view.children[0 if accept else 1].callback(click)
+
+        ctx.send.side_effect = answer
+        for issue, args, change, update in (
+            ("warn", str(SECOND), "unwarn", ""),
+            ("masswarn", f"{SECOND} {THIRD}", "unwarn", " all"),
+            ("tempban", f"{SECOND} 1h", "duration", " +1h"),
+        ):
+            ctx.message.id += 1
+            await self.invoke(issue, ctx, args)
+            number = (await self.cog.history.member_cases(10, SECOND, None))[0]["case_number"]
+            case = await self.cog.history.case_detail(10, number)
+            for accept in (False, True):
+                ctx.message.id += 1
+                prompts.clear()
+                await self.invoke(change, ctx, f"{number}{update}")
+                self.assertEqual(len(prompts), 1)
+                self.assertIn(f"#{number}", prompts[0])
+                self.assertNotIn(str(SECOND), prompts[0])
+                current = await self.cog.history.case_detail(10, number)
+                self.assertEqual(current["revision"] != case["revision"], accept)
 
     async def test_peer_timeout_or_lost_authority_cannot_ban(self):
         ctx = await self.peer_context()
