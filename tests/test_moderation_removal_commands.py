@@ -49,7 +49,7 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
             id=10, default_role=role, get_member=Mock(side_effect=members.get),
             fetch_member=AsyncMock(), unavailable=False, get_channel_or_thread={channel.id: channel}.get,
         )
-        bot = SimpleNamespace(get_guild={guild.id: guild}.get)
+        bot = SimpleNamespace(get_guild={guild.id: guild}.get, is_owner=AsyncMock(return_value=False))
         return SimpleNamespace(
             bot=bot, guild=guild, channel=channel, author=author, clean_prefix="?",
             message=SimpleNamespace(id=100, attachments=[], reference=None), send=AsyncMock(),
@@ -398,7 +398,7 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         ctx.guild.fetch_ban = AsyncMock()
         ctx.guild.unban = AsyncMock()
         ctx.bot.get_user = lambda user_id: None
-        ctx.bot.is_owner = AsyncMock(return_value=False)
+        ctx.bot.get_cog = lambda name: self.cog
         self.cog.bot = ctx.bot
         self.cog.cases_active = True
         self.cog.transparency_channel_id = AsyncMock(return_value=51)
@@ -512,6 +512,101 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.cog.history.member_cases(10, FIRST, None), [])
         ctx.guild.ban.assert_not_awaited()
         ctx.guild.kick.assert_not_awaited()
+
+    async def peer_context(self):
+        ctx = await self.group_context(private=False, author_id=FIRST)
+        ctx.bot.is_owner.return_value = True
+        ctx.guild.get_member(SECOND).top_role = ctx.author.top_role
+        return ctx
+
+    def button_click(self, ctx, user):
+        return SimpleNamespace(
+            user=user, guild_id=ctx.guild.id, channel_id=ctx.channel.id,
+            response=SimpleNamespace(send_message=AsyncMock(), edit_message=AsyncMock()),
+        )
+
+    async def test_only_invoking_bot_owner_can_confirm_a_peer_ban_once(self):
+        ctx = await self.peer_context()
+
+        async def respond(content, **kwargs):
+            if "view" not in kwargs:
+                return
+            view = kwargs["view"]
+            self.assertIn("?ban", content)
+            self.assertIn(f"<@{SECOND}>", content)
+            self.assertNotIn("private reason", content)
+            self.assertFalse(kwargs["allowed_mentions"].users)
+            self.assertEqual([button.label for button in view.children], ["Confirm", "Cancel"])
+            ctx.guild.ban.assert_not_awaited()
+            self.assertEqual(await self.cog.history.member_cases(10, SECOND, None), [])
+            stranger = self.button_click(ctx, ctx.guild.get_member(THIRD))
+            self.assertFalse(await view.interaction_check(stranger))
+            self.assertTrue(stranger.response.send_message.await_args.kwargs["ephemeral"])
+            click = self.button_click(ctx, ctx.author)
+            self.assertTrue(await view.interaction_check(click))
+            self.assertFalse(await view.interaction_check(self.button_click(ctx, ctx.author)))
+            await view.children[0].callback(click)
+            self.assertIsNone(click.response.edit_message.await_args.kwargs["view"])
+
+        ctx.send.side_effect = respond
+        await self.invoke("ban", ctx, f"<@{SECOND}> 0 private reason")
+        self.assertEqual(ctx.send.await_count, 2)
+        ctx.guild.ban.assert_awaited_once()
+        self.assertEqual(ctx.guild.ban.await_args.args[0].id, SECOND)
+        self.assertEqual(len(await self.cog.history.member_cases(10, SECOND, None)), 1)
+
+    async def test_cancelling_a_peer_prompt_stops_the_whole_group_before_enforcement(self):
+        ctx = await self.peer_context()
+
+        async def cancel(content, *, view, **kwargs):
+            ctx.guild.ban.assert_not_awaited()
+            click = self.button_click(ctx, ctx.author)
+            self.assertTrue(await view.interaction_check(click))
+            await view.children[1].callback(click)
+
+        ctx.send.side_effect = cancel
+        for name in ("massban", "masswarn"):
+            ctx.message.id += 1
+            await self.invoke(name, ctx, f"{THIRD} {SECOND}")
+        self.assertEqual(ctx.send.await_count, 2)
+        ctx.guild.ban.assert_not_awaited()
+        self.assertEqual(await self.cog.history.pending_publications(), [])
+
+    async def test_peer_timeout_or_lost_authority_cannot_ban(self):
+        ctx = await self.peer_context()
+        with patch.object(self.removal.PeerConfirmation, "wait", return_value=True):
+            await self.invoke("ban", ctx, str(SECOND))
+        ctx.send.return_value.edit.assert_awaited_once_with(content=self.module.case_text("expired"), view=None)
+        ctx.guild.ban.assert_not_awaited()
+
+        async def confirm(content, **kwargs):
+            if "view" in kwargs:
+                ctx.bot.is_owner.return_value = False
+                await kwargs["view"].children[0].callback(self.button_click(ctx, ctx.author))
+
+        ctx.message.id += 1
+        ctx.send.side_effect = confirm
+        await self.invoke("ban", ctx, str(SECOND))
+        ctx.guild.ban.assert_not_awaited()
+        self.assertEqual(await self.cog.history.member_cases(10, SECOND, None), [])
+
+    async def test_higher_target_is_blocked_even_if_promoted_during_confirmation(self):
+        ctx = await self.peer_context()
+
+        async def promote(content, **kwargs):
+            if "view" in kwargs:
+                ctx.guild.get_member(SECOND).top_role += 1
+                await kwargs["view"].children[0].callback(self.button_click(ctx, ctx.author))
+
+        ctx.send.side_effect = promote
+        await self.invoke("ban", ctx, str(SECOND))
+        self.assertEqual(ctx.send.await_args.args, (self.module.case_text("hierarchy"),))
+        ctx.send.reset_mock()
+        ctx.message.id += 1
+        await self.invoke("ban", ctx, str(SECOND))
+        ctx.send.assert_awaited_once()
+        self.assertEqual(ctx.send.await_args.args, (self.module.case_text("hierarchy"),))
+        ctx.guild.ban.assert_not_awaited()
 
     async def test_lifts_and_invalid_arguments_keep_their_normal_replies(self):
         ctx = await self.group_context(author_id=FIRST)

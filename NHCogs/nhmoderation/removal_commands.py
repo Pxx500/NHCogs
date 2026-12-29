@@ -26,7 +26,8 @@ from ..command_reply import send_private_reply, send_reply
 from ..discord_admission import Priority, for_bot
 from ..messages import message, message_variants, users_message
 from ..operational_support import stored_user_id
-from .case_messages import pack
+from .case_messages import MESSAGE_LIMIT, pack
+from .case_messages import text as case_text
 from .mute_commands import parse_duration
 
 REMOVAL_COMMANDS = frozenset({"kick", "ban", "massban", "tempban", "unban"})
@@ -129,11 +130,12 @@ async def resolve_member(bot, guild, user_id: int, *, priority=Priority.ENFORCEM
         raise commands.UserFeedbackCheckFailure(message("removal.member_lookup_failed")) from error
 
 
-async def _execute(ctx, execute, action: str, user_id: int, *, reason: str | None,
+async def _execute(ctx, execute, action: str, user_id: int, confirmed_peers, *, reason: str | None,
                    days: int = 0, expires_at: float | None = None, group_key: str | None = None):
     target = await resolve_target(ctx, user_id, action)
     return await execute(
         guild=ctx.guild, target=target, actor=ctx.author, action=action, reason=reason,
+        confirmed_peers=confirmed_peers,
         expires_at=expires_at, days=days, request_id=f"command:{ctx.message.id}:{user_id}", group_key=group_key,
     )
 
@@ -166,6 +168,99 @@ async def reply_to_denied_command(cog, ctx, error: commands.CommandError) -> boo
     return True
 
 
+class PeerConfirmation(discord.ui.View):
+    def __init__(self, ctx):
+        super().__init__(timeout=30)
+        self.ctx = ctx
+        self.confirmed = False
+        self.answered = False
+        for label, style, callback in (
+            ("peer_confirm", discord.ButtonStyle.danger, self.confirm),
+            ("cancel", discord.ButtonStyle.secondary, self.cancel),
+        ):
+            button = discord.ui.Button(label=case_text(label), style=style)
+            button.callback = callback
+            self.add_item(button)
+
+    async def ask(self, targets):
+        ctx = self.ctx
+        command = ctx.clean_prefix + ctx.command.qualified_name
+        mentions = " ".join(f"<@{uid}>" for uid in targets)
+        key = "peer_prompt" if len(targets) == 1 else "peer_group_prompt"
+        prompt = case_text(key, command=command, targets=mentions)
+        if len(prompt) > MESSAGE_LIMIT:
+            raise commands.UserFeedbackCheckFailure(case_text("peer_too_many"))
+        reply = await send_reply(ctx, prompt, view=self, allowed_mentions=discord.AllowedMentions.none())
+        if not await self.wait():
+            return self.confirmed
+        try:
+            await for_bot(ctx.bot).run_message(
+                Priority.REPLY, ctx.channel.id, reply.edit, content=case_text("expired"), view=None,
+            )
+        except discord.NotFound:
+            pass
+        return False
+
+    async def interaction_check(self, interaction):
+        if (interaction.user.id != self.ctx.author.id or interaction.guild_id != self.ctx.guild.id
+                or interaction.channel_id != self.ctx.channel.id):
+            await interaction.response.send_message(case_text("denied"), ephemeral=True)
+            return False
+        if self.answered or self.is_finished():
+            await interaction.response.send_message(case_text("expired"), ephemeral=True)
+            return False
+        self.answered = True
+        return True
+
+    async def confirm(self, interaction):
+        await self.finish(interaction, True)
+
+    async def cancel(self, interaction):
+        await self.finish(interaction, False)
+
+    async def finish(self, interaction, confirmed):
+        status = case_text("peer_confirmed" if confirmed else "peer_cancelled")
+        await interaction.response.edit_message(content=status, view=None)
+        self.confirmed = confirmed
+        self.stop()
+
+
+async def review_targets(cog, ctx, targets: Collection[int]) -> frozenset[int] | None:
+    """Return the peers approved for this command, or None to stop the whole command."""
+    if await refuse_self_target(cog, ctx, targets):
+        return None
+    guild = ctx.guild
+    if (ctx.command.qualified_name not in REFUSAL_POOLS or not await ctx.bot.is_owner(ctx.author)
+            or ctx.author.id == guild.owner_id or ctx.author.top_role >= guild.me.top_role):
+        return frozenset()
+    peers = []
+    for uid in targets:
+        if uid in (ctx.author.id, guild.me.id, guild.owner_id):
+            continue
+        try:
+            member = await resolve_member(ctx.bot, guild, uid)
+        except commands.UserFeedbackCheckFailure:
+            if len(targets) == 1:
+                raise
+            # The normal per-target check still runs and cannot approve an unseen peer
+            continue
+        if member is not None and member.top_role == ctx.author.top_role:
+            peers.append(uid)
+    if not peers:
+        return frozenset()
+
+    if not await PeerConfirmation(ctx).ask(targets):
+        return None
+
+    actor = guild.get_member(ctx.author.id)
+    channel = guild.get_channel_or_thread(ctx.channel.id)
+    if (ctx.bot.get_guild(guild.id) is not guild or guild.unavailable
+            or ctx.bot.get_cog("NHModeration") is not cog or not actor or not channel
+            or not channel.permissions_for(actor).manage_messages or not await ctx.bot.is_owner(actor)):
+        raise commands.UserFeedbackCheckFailure(message("shared.command_feedback.denied"))
+    return frozenset(peers)
+
+
 async def refuse_self_target(cog, ctx, targets: Collection[int]) -> bool:
     """Handle a solo self-target before the command builds a failure summary."""
     if len(targets) != 1 or ctx.author.id not in targets:
@@ -181,10 +276,10 @@ async def refuse_self_target(cog, ctx, targets: Collection[int]) -> bool:
 
 async def run_removal(cog, ctx, action: str, user: str, arguments: str, *, duration: str | None = None) -> None:
     user_id = parse_user_id(user)
-    expires_at = None
+    delay = None
     if duration is not None:
         try:
-            expires_at = (datetime.now(timezone.utc) + parse_duration(duration)).timestamp()
+            delay = parse_duration(duration)
         except (ValueError, OverflowError) as error:
             raise commands.BadArgument(message("removal.invalid_duration")) from error
     reason = arguments.strip() or None
@@ -192,9 +287,14 @@ async def run_removal(cog, ctx, action: str, user: str, arguments: str, *, durat
     if action in {"ban", "tempban"}:
         default_days = await current_setting(cog, ctx.guild, "ban_days")
         days, reason = parse_ban_arguments(arguments, default_days)
-    if await refuse_self_target(cog, ctx, (user_id,)):
+    peers = await review_targets(cog, ctx, (user_id,))
+    if peers is None:
         return
-    await _execute(ctx, cog.sanctions.execute, action, user_id, reason=reason, days=days, expires_at=expires_at)
+    try:
+        expires_at = (datetime.now(timezone.utc) + delay).timestamp() if delay else None
+    except (ValueError, OverflowError, OSError) as error:
+        raise commands.BadArgument(message("removal.invalid_duration")) from error
+    await _execute(ctx, cog.sanctions.execute, action, user_id, peers, reason=reason, days=days, expires_at=expires_at)
     await send_success(cog, ctx, action)
 
 
@@ -211,7 +311,8 @@ async def run_massban(cog, ctx, user: str, arguments: str) -> None:
     targets, arguments = parse_group_targets(user, arguments)
     default_days = await current_setting(cog, ctx.guild, "ban_days")
     days, reason = parse_ban_arguments(arguments, default_days)
-    if await refuse_self_target(cog, ctx, targets):
+    peers = await review_targets(cog, ctx, targets)
+    if peers is None:
         return
     failures = []
     converted = 0
@@ -220,7 +321,7 @@ async def run_massban(cog, ctx, user: str, arguments: str) -> None:
         for user_id in targets:
             try:
                 _, action = await _execute(
-                    ctx, cog.sanctions.execute_with_action, "ban", user_id,
+                    ctx, cog.sanctions.execute_with_action, "ban", user_id, peers,
                     reason=reason, days=days, group_key=group_key,
                 )
                 if action == "duration":

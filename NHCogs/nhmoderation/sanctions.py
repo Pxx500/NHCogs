@@ -85,16 +85,22 @@ def _joined_at(member):
     return joined.timestamp() if joined else None
 
 
-async def check_hierarchy(bot, guild, actor, target):
+async def check_hierarchy(bot, guild, actor, target, confirmed_peers=frozenset()):
     if target.id in (actor.id, guild.me.id, guild.owner_id):
         raise SanctionRejected(text("protected"))
     if not hasattr(target, "top_role"):
+        if target.id in confirmed_peers:
+            raise SanctionRejected(text("hierarchy"))
         return
     if target.top_role >= guild.me.top_role:
         raise SanctionRejected(text("hierarchy"))
-    if (actor.id not in (guild.owner_id, guild.me.id)
-            and (not hasattr(actor, "top_role") or actor.top_role <= target.top_role)
-            and not await bot.is_owner(actor)):
+    if actor.id in (guild.owner_id, guild.me.id):
+        return
+    if not hasattr(actor, "top_role") or actor.top_role < target.top_role:
+        raise SanctionRejected(text("hierarchy"))
+    if actor.top_role == target.top_role and (
+        target.id not in confirmed_peers or not await bot.is_owner(actor)
+    ):
         raise SanctionRejected(text("hierarchy"))
 
 
@@ -329,7 +335,7 @@ class Sanctions:
 
     async def execute_with_action(
         self, *, guild, target, actor, action, request_id, reason=None, expires_at=None,
-        days=0, points=None, group_key=None, authorized=None,
+        days=0, points=None, group_key=None, authorized=None, confirmed_peers=frozenset(),
     ) -> tuple[int, str]:
         """Return the case number and the action actually recorded, including on replay."""
         if not self.enabled(guild.id):
@@ -340,7 +346,7 @@ class Sanctions:
                 return previous
             target = guild.get_member(target.id) or target
             actor = guild.get_member(actor.id) or actor
-            await check_hierarchy(self.cog.bot, guild, actor, target)
+            await check_hierarchy(self.cog.bot, guild, actor, target, confirmed_peers)
             if authorized is not None and (not authorized() or guild.get_member(target.id) is None):
                 raise SanctionRejected(text("denied"))
             decision = Decision(guild.id, request_id, target.id, actor.id, action, time(), reason, expires_at, points,
@@ -542,6 +548,7 @@ class Sanctions:
 
     async def warn_group(
         self, guild, actor, requests, group_key, reason, *, points=0, members_only=False, authorized=None,
+        confirmed_peers=frozenset(),
     ):
         if not self.enabled(guild.id):
             raise commands.UserFeedbackCheckFailure(text("not_ready"))
@@ -553,7 +560,8 @@ class Sanctions:
                 if member is None and members_only:
                     continue
                 await check_hierarchy(
-                    self.cog.bot, guild, guild.get_member(actor.id) or actor, member or discord.Object(id=target_id),
+                    self.cog.bot, guild, guild.get_member(actor.id) or actor,
+                    member or discord.Object(id=target_id), confirmed_peers,
                 )
             except commands.UserFeedbackCheckFailure:
                 continue

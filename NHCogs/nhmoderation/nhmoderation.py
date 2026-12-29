@@ -2521,10 +2521,9 @@ class NHModeration(commands.Cog):
                     "mute_duration_seconds", default=mute_commands.DEFAULT_MUTE_DURATION_SECONDS,
                 )
                 duration = timedelta(seconds=seconds)
-            expires_at = (ctx.message.created_at + duration).timestamp()
         except (ValueError, OverflowError, OSError) as error:
             raise commands.BadArgument(mute_commands.text("invalid_duration")) from error
-        await self._execute_role_sanctions(ctx, [first, *additional], "smute", reason=reason, expires_at=expires_at)
+        await self._execute_role_sanctions(ctx, [first, *additional], "smute", reason=reason, duration=duration)
 
     @commands.command(name="unmute", usage="<users...> [reason]")
     @commands.guild_only()
@@ -2544,10 +2543,10 @@ class NHModeration(commands.Cog):
         self, ctx: commands.Context, member: mute_commands.MuteTarget, duration: str, *, reason: str = "",
     ) -> None:
         try:
-            expires_at = (datetime.now(timezone.utc) + mute_commands.parse_duration(duration)).timestamp()
+            delay = mute_commands.parse_duration(duration)
         except (ValueError, OverflowError, OSError) as error:
             raise commands.BadArgument(mute_commands.text("invalid_duration")) from error
-        await self._execute_voice_sanction(ctx, member, "voicemute", reason, expires_at=expires_at)
+        await self._execute_voice_sanction(ctx, member, "voicemute", reason, duration=delay)
 
     @commands.command(name="voiceunmute", usage="<member> [reason]")
     @commands.guild_only()
@@ -2570,13 +2569,15 @@ class NHModeration(commands.Cog):
     async def voiceunban(self, ctx: commands.Context, member: mute_commands.MuteTarget, *, reason: str = "") -> None:
         await self._execute_voice_sanction(ctx, member, "voiceunban", reason)
 
-    async def _execute_voice_sanction(self, ctx, member, action, reason, *, expires_at=None) -> None:
-        if await removal_commands.refuse_self_target(self, ctx, (member.id,)):
+    async def _execute_voice_sanction(self, ctx, member, action, reason, *, duration=None) -> None:
+        peers = await removal_commands.review_targets(self, ctx, (member.id,))
+        if peers is None:
             return
+        expires_at = mute_commands.deadline(duration, datetime.now(timezone.utc))
         try:
             await self.sanctions.execute(
                 guild=ctx.guild, target=member, actor=ctx.author, action=action, reason=reason or None,
-                expires_at=expires_at, request_id=f"command:{ctx.message.id}:{member.id}",
+                expires_at=expires_at, confirmed_peers=peers, request_id=f"command:{ctx.message.id}:{member.id}",
             )
         except VoiceActionIncomplete as error:
             await send_reply(ctx, str(error), allowed_mentions=discord.AllowedMentions.none())
@@ -2589,13 +2590,16 @@ class NHModeration(commands.Cog):
             return
         await removal_commands.send_success(self, ctx, action)
 
-    async def _execute_role_sanctions(self, ctx, users, action, *, reason, expires_at=None) -> None:
+    async def _execute_role_sanctions(self, ctx, users, action, *, reason, duration=None) -> None:
         private = channel_is_private(ctx.guild, ctx.channel)
         targets = {}
         for target in users:
             targets.setdefault(target if isinstance(target, int) else target.id, target)
-        if await removal_commands.refuse_self_target(self, ctx, targets):
+        peers = await removal_commands.review_targets(self, ctx, targets)
+        if peers is None:
             return
+        start = datetime.now(timezone.utc) if peers else ctx.message.created_at
+        expires_at = mute_commands.deadline(duration, start)
         details = []
         succeeded = 0
         for target_id, target in targets.items():
@@ -2603,7 +2607,7 @@ class NHModeration(commands.Cog):
                 member = await mute_commands.resolve_mute_target(ctx, target_id) if isinstance(target, int) else target
                 case_number = await self.sanctions.execute(
                     guild=ctx.guild, target=member, actor=ctx.author, action=action, reason=reason,
-                    expires_at=expires_at, request_id=f"command:{ctx.message.id}:{member.id}",
+                    expires_at=expires_at, confirmed_peers=peers, request_id=f"command:{ctx.message.id}:{member.id}",
                 )
             except commands.UserFeedbackCheckFailure as error:
                 if private:
@@ -3000,12 +3004,13 @@ class NHModeration(commands.Cog):
     async def warn(self, ctx: commands.Context, user: str, *, arguments: str = "") -> None:
         points, reason = warning_arguments(arguments)
         user_id = removal_commands.parse_user_id(user)
-        if await removal_commands.refuse_self_target(self, ctx, (user_id,)):
+        peers = await removal_commands.review_targets(self, ctx, (user_id,))
+        if peers is None:
             return
         target = await removal_commands.resolve_target(ctx, user_id, "warning")
         number = await self.sanctions.execute(
             guild=ctx.guild, target=target, actor=ctx.author, action="warning", reason=reason,
-            request_id=f"command:{ctx.message.id}:{user_id}", points=points,
+            request_id=f"command:{ctx.message.id}:{user_id}", points=points, confirmed_peers=peers,
         )
         if channel_is_private(ctx.guild, ctx.channel):
             await send_private_reply(
@@ -3022,11 +3027,13 @@ class NHModeration(commands.Cog):
     async def masswarn(self, ctx: commands.Context, user: str, *, arguments: str = "") -> None:
         targets, arguments = removal_commands.parse_group_targets(user, arguments)
         points, reason = warning_arguments(arguments)
-        if await removal_commands.refuse_self_target(self, ctx, targets):
+        peers = await removal_commands.review_targets(self, ctx, targets)
+        if peers is None:
             return
         requests = {uid: f"command:{ctx.message.id}:{uid}" for uid in targets}
         number, count = await self.sanctions.warn_group(
             ctx.guild, ctx.author, requests, f"masswarn:{ctx.message.id}", reason, points=points,
+            confirmed_peers=peers,
         )
         summary = users_message("nhmoderation.cases.group_result", count, len(targets))
         if number and channel_is_private(ctx.guild, ctx.channel):

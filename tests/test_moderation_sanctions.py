@@ -343,15 +343,20 @@ class SanctionTests(IsolatedAsyncioTestCase):
         await self.service.expire(self.guild, original)
         self.target.remove_roles.assert_not_awaited()
 
-    async def test_hierarchy_both_owner_exemptions_and_bot_limit(self):
+    async def test_hierarchy_requires_peer_confirmation_and_preserves_bot_limit(self):
         self.target.top_role = self.actor.top_role
         with self.assertRaisesRegex(Exception, "outrank"):
             await self.execute("kick", "equal")
-        self.target.top_role += 1
-        with self.assertRaisesRegex(Exception, "outrank"):
-            await self.execute("kick", "higher")
+        with self.assertRaisesRegex(self.service.Rejected, "outrank"):
+            await self.execute("kick", "non-owner", confirmed_peers={self.target.id})
         self.bot.is_owner.return_value = True
-        await self.execute("kick", "bot-owner")
+        with self.assertRaisesRegex(self.service.Rejected, "outrank"):
+            await self.execute("kick", "unconfirmed-owner")
+        self.target.top_role += 1
+        with self.assertRaisesRegex(self.service.Rejected, "outrank"):
+            await self.execute("kick", "higher", confirmed_peers={self.target.id})
+        with self.assertRaisesRegex(self.service.Rejected, "outrank"):
+            await self.execute("kick", "bot-owner")
         self.bot.is_owner.return_value = False
         self.guild.owner_id = self.actor.id
         await self.execute("kick", "guild-owner")
@@ -361,7 +366,7 @@ class SanctionTests(IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(Exception, "yourself"):
             await self.service.execute(guild=self.guild, target=self.actor, actor=self.actor,
                                        action="kick", request_id="self")
-        self.assertEqual(self.guild.kick.await_count, 2)
+        self.assertEqual(self.guild.kick.await_count, 1)
 
     async def test_owner_gets_a_random_self_kick_reply_without_a_case(self):
         self.ctx.bot = self.bot
