@@ -1442,6 +1442,29 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 "Something went wrong while running this command and the error was logged",
             )
 
+    async def test_denied_ban_jokes_only_for_a_local_check_with_a_target(self):
+        class CheckFailure(Exception):
+            pass
+
+        with loaded_nhmoderation() as module, mock.patch.multiple(
+            module.commands, CheckFailure=CheckFailure, MissingRequiredArgument=ValueError, create=True,
+        ):
+            subject = object.__new__(module.NHModeration)
+            subject.denial_cooldown = mock.Mock(update_rate_limit=mock.Mock(return_value=None))
+            ctx = SimpleNamespace(
+                bot=SimpleNamespace(), guild=SimpleNamespace(id=10), channel=SimpleNamespace(id=20),
+                author=SimpleNamespace(id=125000000000000001), command=SimpleNamespace(qualified_name="ban"),
+                permissions=SimpleNamespace(manage_messages=False), send=mock.AsyncMock(),
+                view=SimpleNamespace(buffer="!ban <@125000000000000002> private note", index=4),
+            )
+            await subject.cog_command_error(ctx, CheckFailure("The global check functions for command ban failed."))
+            ctx.send.assert_not_awaited()
+            await subject.cog_command_error(ctx, CheckFailure("The check functions for command ban failed."))
+            ctx.send.assert_awaited_once()
+            replies = module.removal_commands.message_variants("nhmoderation.cases.denied_target.ban")
+            self.assertIn(ctx.send.await_args.args[0], replies)
+            subject.denial_cooldown.update_rate_limit.assert_called_once_with(ctx)
+
     async def test_permission_check_failure_returns_user_feedback(self):
         class CheckFailure(Exception):
             pass

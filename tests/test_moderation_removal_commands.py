@@ -416,6 +416,76 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         self.cog.sanctions = self.module.Sanctions(self.cog)
         return ctx
 
+    def unprivileged_context(self):
+        ctx = self.context(author_id=FIRST)
+        self.module.commands.Cog.__init__(self.cog)
+        self.cog.requires.ready_event.set()
+        ctx.cog = self.cog
+        ctx.bot.can_run = AsyncMock(return_value=True)
+        ctx.bot.is_owner = ctx.bot.is_admin = ctx.bot.is_mod = AsyncMock(return_value=False)
+        ctx.bot.verify_permissions_hooks = AsyncMock(return_value=None)
+        ctx.bot.cog_disabled_in_guild = AsyncMock(return_value=False)
+        ctx.bot.dispatch = Mock()
+        ctx.author.voice = ctx.channel.category = None
+        ctx.author.roles = []
+        ctx.guild.owner_id = THIRD
+        ctx.permissions = self.module.discord.Permissions.none()
+        ctx.bot_permissions = self.module.discord.Permissions.all()
+        return ctx
+
+    async def invoke_denied(self, ctx, name, arguments):
+        command = getattr(self.cog, name).copy()
+        command.cog = self.cog
+        command.requires.ready_event.set()
+        ctx.permission_state = import_module("redbot.core.commands.requires").PermState.NORMAL
+        ctx.view = self.view(f"?{name} {arguments}")
+        ctx.view.get_word()
+        position = ctx.view.index
+        ctx.send.reset_mock()
+        with self.assertRaises(self.module.commands.CheckFailure) as denied:
+            await command.invoke(ctx)
+        await command.dispatch_error(ctx, denied.exception)
+        self.assertEqual(ctx.view.index, position)
+        ctx.guild.get_member.assert_not_called()
+        ctx.guild.fetch_member.assert_not_awaited()
+        self.cog.sanctions.execute.assert_not_awaited()
+
+    async def test_denied_commands_reply_about_the_attempt_without_resolving_targets(self):
+        ctx = self.unprivileged_context()
+        for name, pool in (
+            ("ban", "ban"), ("tempban", "ban"), ("massban", "ban"), ("kick", "kick"),
+            ("warn", "warning"), ("masswarn", "warning"), ("mute", "smute"),
+            ("voicemute", "voicemute"), ("voiceban", "voiceban"),
+        ):
+            for kind in ("self_target", "denied_target"):
+                with self.subTest(command=name, kind=kind):
+                    ctx.author.id += 1
+                    target = f"<@!{ctx.author.id}>" if kind == "self_target" else str(FIRST)
+                    await self.invoke_denied(ctx, name, f"{target} 1h private note")
+                    ctx.send.assert_awaited_once()
+                    replies = self.removal.message_variants(f"nhmoderation.cases.{kind}.{pool}")
+                    self.assertIn(ctx.send.await_args.args[0], replies)
+                    self.assertFalse(ctx.send.await_args.kwargs["allowed_mentions"].users)
+
+    async def test_denial_jokes_share_a_cooldown_and_respect_other_failures(self):
+        ctx = self.unprivileged_context()
+        ctx.bot.can_run.return_value = False
+        await self.invoke_denied(ctx, "ban", str(FIRST))
+        ctx.send.assert_not_awaited()
+        ctx.bot.can_run.return_value = True
+        denied = self.module.catalog_text("shared.command_feedback.denied")
+        for name, args in (("ban", ""), ("kick", "nonsense"), ("unban", str(SECOND))):
+            await self.invoke_denied(ctx, name, args)
+            self.assertEqual(ctx.send.await_args.args, (denied,))
+        await self.invoke_denied(ctx, "masswarn", f"{FIRST} <@{SECOND}>")
+        replies = self.removal.message_variants("nhmoderation.cases.denied_target.warning")
+        self.assertIn(ctx.send.await_args.args[0], replies)
+        await self.invoke_denied(ctx, "mute", str(FIRST))
+        ctx.send.assert_not_awaited()
+        ctx.author.id = SECOND
+        await self.invoke_denied(ctx, "mute", f"{SECOND} {SECOND} 1h")
+        self.assertIn(ctx.send.await_args.args[0], self.removal.message_variants("nhmoderation.cases.self_target.smute"))
+
     async def test_public_self_target_replies(self):
         await self.check_self_target_replies(private=False)
 

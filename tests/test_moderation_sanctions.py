@@ -366,6 +366,7 @@ class SanctionTests(IsolatedAsyncioTestCase):
     async def test_owner_gets_a_random_self_kick_reply_without_a_case(self):
         self.ctx.bot = self.bot
         self.ctx.channel = NS(id=22)
+        self.ctx.command = self.cog.kick
         self.ctx.send = AsyncMock()
         self.actor.id = 125000000000000021
         self.guild.owner_id = self.actor.id

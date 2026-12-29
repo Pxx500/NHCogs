@@ -11,7 +11,11 @@ from urllib.parse import urlsplit
 import discord
 from redbot.core import commands
 
-from ..command_feedback import send_command_feedback, user_facing_command_message
+from ..command_feedback import (
+    is_local_check_failure,
+    send_command_feedback,
+    user_facing_command_message,
+)
 from ..command_overview import (
     MAX_FIELD_VALUE_LENGTH,
     group_overview_is_private,
@@ -26,6 +30,11 @@ from .case_messages import pack
 from .mute_commands import parse_duration
 
 REMOVAL_COMMANDS = frozenset({"kick", "ban", "massban", "tempban", "unban"})
+REFUSAL_POOLS = {
+    "ban": "ban", "tempban": "ban", "massban": "ban", "kick": "kick",
+    "warn": "warning", "masswarn": "warning", "mute": "smute",
+    "voiceban": "voiceban", "voicemute": "voicemute",
+}
 DEFAULT_BAN_DAYS = 0
 MAX_BAN_DAYS = 7
 UNKNOWN_MEMBER_CODE = 10007
@@ -129,17 +138,44 @@ async def _execute(ctx, execute, action: str, user_id: int, *, reason: str | Non
     )
 
 
-async def refuse_self_target(cog, ctx, action: str, targets: Collection[int]) -> bool:
+def refusal_reply(pool: str, *, self_target: bool) -> str:
+    kind = "self_target" if self_target else "denied_target"
+    return random.choice(message_variants(f"nhmoderation.cases.{kind}.{pool}"))
+
+
+async def reply_to_denied_command(cog, ctx, error: commands.CommandError) -> bool:
+    """Read only the target tokens left unparsed when Red denied the command."""
+    if not is_local_check_failure(error) or ctx.guild is None:
+        return False
+    name = ctx.command.qualified_name
+    pool = REFUSAL_POOLS.get(name)
+    if not pool or ctx.permissions.manage_messages:
+        return False
+    parts = ctx.view.buffer[ctx.view.index:].split(maxsplit=1)
+    if not parts:
+        return False
+    try:
+        if name in {"massban", "masswarn", "mute"} and len(parts) > 1:
+            targets, _ = parse_group_targets(*parts)
+        else:
+            targets = [parse_user_id(parts[0])]
+    except commands.BadArgument:
+        return False
+    if cog.denial_cooldown.update_rate_limit(ctx) is None:
+        await send_command_feedback(ctx, refusal_reply(pool, self_target=targets == [ctx.author.id]))
+    return True
+
+
+async def refuse_self_target(cog, ctx, targets: Collection[int]) -> bool:
     """Handle a solo self-target before the command builds a failure summary."""
     if len(targets) != 1 or ctx.author.id not in targets:
         return False
     if ctx.author.id == ctx.guild.me.id or not cog.sanctions.enabled(ctx.guild.id):
         return False
-    if action not in {"ban", "tempban", "kick", "warning", "smute", "voicemute", "voiceban"}:
+    pool = REFUSAL_POOLS.get(ctx.command.qualified_name)
+    if not pool:
         return False
-    pool = "ban" if action == "tempban" else action
-    replies = message_variants(f"nhmoderation.cases.self_target.{pool}")
-    await send_reply(ctx, random.choice(replies), allowed_mentions=discord.AllowedMentions.none())
+    await send_command_feedback(ctx, refusal_reply(pool, self_target=True))
     return True
 
 
@@ -156,7 +192,7 @@ async def run_removal(cog, ctx, action: str, user: str, arguments: str, *, durat
     if action in {"ban", "tempban"}:
         default_days = await current_setting(cog, ctx.guild, "ban_days")
         days, reason = parse_ban_arguments(arguments, default_days)
-    if await refuse_self_target(cog, ctx, action, (user_id,)):
+    if await refuse_self_target(cog, ctx, (user_id,)):
         return
     await _execute(ctx, cog.sanctions.execute, action, user_id, reason=reason, days=days, expires_at=expires_at)
     await send_success(cog, ctx, action)
@@ -175,7 +211,7 @@ async def run_massban(cog, ctx, user: str, arguments: str) -> None:
     targets, arguments = parse_group_targets(user, arguments)
     default_days = await current_setting(cog, ctx.guild, "ban_days")
     days, reason = parse_ban_arguments(arguments, default_days)
-    if await refuse_self_target(cog, ctx, "ban", targets):
+    if await refuse_self_target(cog, ctx, targets):
         return
     failures = []
     converted = 0

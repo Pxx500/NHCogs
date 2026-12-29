@@ -160,6 +160,11 @@ def _argument_message(error: BaseException) -> str | None:
     return None
 
 
+def is_local_check_failure(error: BaseException) -> bool:
+    """Identify Red's standard command check failure, excluding global blocks."""
+    return _matches(error, "CheckFailure") and bool(_LOCAL_CHECK_FAILURE.fullmatch(_error_text(error)))
+
+
 def _check_message(error: BaseException) -> str | object | None:
     for name in _PERMISSION_TYPES:
         if _matches(error, name):
@@ -169,7 +174,7 @@ def _check_message(error: BaseException) -> str | object | None:
     text = _error_text(error)
     if _GLOBAL_CHECK_FAILURE.fullmatch(text):
         return _NO_REPLY
-    if not text or _LOCAL_CHECK_FAILURE.fullmatch(text):
+    if not text or is_local_check_failure(error):
         return discord_text("shared.command_feedback.denied")
     return text
 
