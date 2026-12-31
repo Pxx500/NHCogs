@@ -352,6 +352,7 @@
   "tier_distribution": "Tier distribution",
   "gate_tier": "Gate Tier {tier}",
   "current_tier_distribution": "Current Tier Distribution:",
+  "manual_achievement_role_reverted": "<@{actor_id}> I reverted your role change, please use the bot to grant or revoke achievements",
   "gate_roles_must_be_changed_through_the": "<@{actor_id}> Gate roles must be changed through the bot. Your manual role change was automatically reverted",
   "achievement_proof_export": "Achievement proof export",
   "achievement_proof_export_is_unavailable_in_this": "Achievement proof export is unavailable in this channel",

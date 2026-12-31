@@ -34,6 +34,7 @@ from NHCogs.messages import message as discord_text
 from NHCogs.messages import message_doc
 from NHCogs.storage import close_sqlite_async, finish_worker
 
+from ..audit_matching import role_entry_matches
 from ..command_overview import send_group_overview
 from ..operational_errors import OperationalFailure, server_notice
 from ..operational_support import NHMISC_CONFIG_IDENTIFIER, OperationalSupport
@@ -7460,6 +7461,7 @@ class NHMisc(commands.Cog):
         before_role_ids = {role.id for role in before.roles}
         after_role_ids = {role.id for role in after.roles}
         changed_role_ids = before_role_ids ^ after_role_ids
+        received_at = time.time()
         authorized_gate_roles = self._authorized_gate_role_edits.get((after.guild.id, after.id))
         if (
             after.bot
@@ -7489,7 +7491,6 @@ class NHMisc(commands.Cog):
             or after_gate_roles == before_gate_roles | authorized_gate_roles
             or authorized_gate_roles <= after_gate_roles < before_gate_roles
         )
-        restored_gate = False
         if before_gate_roles != after_gate_roles and not authorized_gate_change:
             completed_count = await self._achievement_store.get_gate_projection(
                 after.guild.id,
@@ -7576,9 +7577,12 @@ class NHMisc(commands.Cog):
                     rendered_roles=rendered_roles,
                 ),
             )
-        if restored_gate:
             task = asyncio.create_task(
-                self._notify_unauthorized_gate_actor(after.guild, after.id)
+                self._notify_achievement_role_editor(
+                    after.guild, after.id, received_at,
+                    {"added": after_role_ids - before_role_ids, "removed": before_role_ids - after_role_ids},
+                    gate_only=set(corrected_roles).issubset(GATE_TIER_ROLE_IDS),
+                )
             )
             self._audit_log_tasks.add(task)
             task.add_done_callback(self._audit_log_tasks.discard)
@@ -7589,49 +7593,37 @@ class NHMisc(commands.Cog):
 
         return await for_bot(self.bot).run_scoped(Priority.AUDIT, ("audit-log", guild.id), read_page)
 
-    async def _notify_unauthorized_gate_actor(
-        self, guild: discord.Guild, member_id: int
+    async def _notify_achievement_role_editor(
+        self, guild: discord.Guild, member_id: int, received_at: float,
+        delta: dict[str, set[int]], *, gate_only: bool,
     ) -> None:
         permissions = getattr(guild.me, "guild_permissions", None)
         if permissions is None or not permissions.view_audit_log:
-            log.warning(
-                "Cannot attribute unauthorized Gate change in guild %s: "
-                "View Audit Log is missing",
-                guild.id,
-            )
+            log.warning("Cannot attribute role change in guild %s without View Audit Log", guild.id)
             return
         await asyncio.sleep(2)
         try:
-            for entry in await self._recent_audit_entries(guild, discord.AuditLogAction.member_role_update, 8):
-                target = getattr(entry, "target", None)
-                if target is None or target.id != member_id:
-                    continue
-                created_at = getattr(entry, "created_at", None)
-                if created_at is None or (
-                    datetime.now(timezone.utc) - created_at
-                ).total_seconds() > 30:
-                    continue
-                actor = getattr(entry, "user", None)
-                if actor is None or actor.bot:
-                    continue
-                delivered = await self._send_guild_alert(
-                    guild,
-                    discord_text('nhmisc_achievements.gate_roles_must_be_changed_through_the', actor_id=actor.id),
-                    ping_user=actor,
-                )
-                if not delivered:
-                    log.warning(
-                        "Could not notify the moderator about a reverted Gate "
-                        "change in guild %s because the alert channel is unavailable",
-                        guild.id,
-                    )
+            entries = await self._recent_audit_entries(guild, discord.AuditLogAction.member_role_update, 8)
+            actors = {
+                entry.user_id: entry.user for entry in entries
+                if role_entry_matches(entry, guild.id, member_id, received_at, delta)
+            }
+            if len(actors) != 1:
                 return
-        except (discord.Forbidden, discord.HTTPException):
-            log.warning(
-                "Could not notify the moderator about a reverted Gate change "
-                "in guild %s",
-                guild.id,
+            actor = next(iter(actors.values()))
+            if actor is None or actor.bot:
+                return
+            message = (
+                "nhmisc_achievements.gate_roles_must_be_changed_through_the"
+                if gate_only else "nhmisc_achievements.manual_achievement_role_reverted"
             )
+            delivered = await self._send_guild_alert(
+                guild, discord_text(message, actor_id=actor.id), ping_user=actor,
+            )
+            if not delivered:
+                log.warning("Alert channel unavailable for reverted role change in guild %s", guild.id)
+        except (discord.Forbidden, discord.HTTPException):
+            log.warning("Could not notify the editor of a reverted role change in guild %s", guild.id)
 
     @commands.Cog.listener("on_member_remove")
     async def on_role_analytics_member_remove(self, member: discord.Member) -> None:

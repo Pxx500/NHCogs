@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import discord
 
-from .audit import AUDIT_RECENCY, audit_entry_matches, member_role_delta, role_entry_delta
+from ..audit_matching import AUDIT_RECENCY, audit_entry_matches, member_role_delta, role_entry_delta
 from .models import ROLE_SANCTIONS
 
 _MEMBER_LIMIT = 1024
