@@ -86,6 +86,8 @@ async def show_result(cog, interaction, result) -> None:  # noqa: PLR0912 - expl
         content, attachments = payload["content"], payload["attachments"]
         embed = payload["embed"]
         view = CaptchaQuestionView(cog, interaction.guild.id, interaction.user.id, result)
+    elif result.status == "test_expired":
+        content = discord_text("honeypot_joinwatch.verification.test_expired")
     elif result.status == "incorrect":
         content = discord_text("honeypot_captcha.verification.that_answer_wasn_t_correct_but_you")
         view = CaptchaRetryView(cog, interaction.guild.id, interaction.user.id)

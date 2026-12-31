@@ -43,6 +43,17 @@ class CaptchaViewTests(unittest.IsolatedAsyncioTestCase):
             restricted.delete_original_response.assert_not_awaited()
             self.assertIn("moderator", restricted.edit_original_response.await_args.kwargs["content"])
 
+    async def test_expired_test_retires_the_question_without_a_ban_warning(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
+            views = importlib.import_module("NHCogs.honeypot.captcha_views")
+            result = importlib.import_module("NHCogs.honeypot.joinwatch_verification").VerificationResult
+            click = interaction()
+            await views.show_result(object(), click, result("test_expired"))
+            reply = click.edit_original_response.await_args.kwargs
+            self.assertIn("expired", reply["content"])
+            self.assertNotIn("ban", reply["content"])
+            self.assertIsNone(reply["view"])
+
     async def test_failed_test_explains_role_status_without_claiming_success(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
             views = importlib.import_module("NHCogs.honeypot.captcha_views")

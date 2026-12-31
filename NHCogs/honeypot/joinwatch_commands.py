@@ -268,7 +268,10 @@ async def joinwatch_bantimers(cog, ctx: commands.Context) -> None:
             else discord_text("honeypot_joinwatch.commands.unknown")
         )
         if data.get("test"):
-            tests.append(discord_text("honeypot_joinwatch.commands.test_applied", member=member_label, applied=applied))
+            tests.append(discord_text(
+                "honeypot_joinwatch.commands.test_applied", member=member_label,
+                deadline=discord.utils.format_dt(expires_at, style="R"), applied=applied,
+            ))
             continue
         deadline = (
             discord_text("honeypot_joinwatch.commands.due_now")
