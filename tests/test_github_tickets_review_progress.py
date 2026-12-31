@@ -479,6 +479,47 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(("add_assignee", "DevB"), self.client.calls)
         self.assertEqual([uid for uid, _ in self.pings], [102])
 
+    async def test_review_retry_does_not_claim_a_ticket_that_opened_after_the_review(self):
+        self._second_event("reviewed", 2, "unsolicited", "commented")
+        # A retry starts on the first page even when the review is outside the last 100 events.
+        self.client.timeline.extend(
+            self.mods.github_app.TimelineEvent("committed", None, at(2), f"commit-{i}")
+            for i in range(101)
+        )
+        self.fail_pings = True
+        with self.assertLogs(self.mods.github_sync.log, level="ERROR"):
+            await self.poll(3)
+        self.assertIsNone((await self.store.get_ticket(self.ticket_id)).reviewer(102))
+
+        actor = self.mods.coordinator.TicketActor(101, True, False)
+        self.assertTrue((await self.coordinator.unassign(self.ticket_id, actor)).success)
+        await self.sync.drain_outbox_once()
+        self.fail_pings = False
+        await self.poll(4)
+        await self.sync.drain_outbox_once()
+        self.assertEqual(len(self.unpinged), 1)
+        self.assertFalse((await self.store.get_ticket(self.ticket_id)).assigned)
+        self.assertNotIn(("add_assignee", "DevB"), self.client.calls)
+
+    async def test_review_retry_after_decline_and_manual_unassignment(self):
+        first = self.mods.coordinator.TicketActor(101, True, False)
+        second = self.mods.coordinator.TicketActor(102, True, False)
+        self.assertTrue((await self.coordinator.unassign(self.ticket_id, first)).success)
+        await self.sync.drain_outbox_once()
+        self.assertTrue((await self.coordinator.decline(self.ticket_id, second)).success)
+
+        self._second_event("reviewed", 2, "claim", "commented")
+        self.fail_pings = True
+        with self.assertLogs(self.mods.github_sync.log, level="ERROR"):
+            await self.poll(3)
+        self.assertIsNotNone((await self.store.get_ticket(self.ticket_id)).reviewer(102))
+        self.assertTrue((await self.coordinator.unassign(self.ticket_id, second)).success)
+        await self.sync.drain_outbox_once()
+        self.fail_pings = False
+        await self.poll(4)
+        self.assertEqual(len(self.unpinged), 1)
+        self.assertFalse((await self.store.get_ticket(self.ticket_id)).assigned)
+
     async def test_pending_write_replay_uses_requests_active_at_the_start(self):
         async def hold_assignment():
             await self.store.enqueue_outbox(
@@ -539,16 +580,34 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(reviewer)
         self.assertEqual(reviewer.progress.status.value, "approved")
 
-    async def test_withdrawal_or_comment_before_approval_consumes_request(self):
-        for index, event in enumerate(("review_request_removed", "reviewed")):
-            with self.subTest(event=event):
-                await self.request((802, "DevB"))
-                await self.poll(3 + 2 * index)
-                await self.request()
-                self._second_event(event, 4 + 2 * index, f"before-{index}", "commented")
-                self._second_event("reviewed", 4 + 2 * index, f"after-{index}", "approved")
-                await self.poll(4 + 2 * index)
-                self.assertIsNone((await self.store.get_ticket(self.ticket_id)).reviewer(102))
+    async def test_withdrawal_before_comment_and_approval_prevents_joining(self):
+        await self.request((802, "DevB"))
+        await self.poll(3)
+        await self.request()
+        self._second_event("review_request_removed", 4, "withdrawn")
+        self._second_event("reviewed", 4, "comments", "commented")
+        self._second_event("reviewed", 4, "approval", "approved")
+        await self.poll(4)
+        self.assertIsNone((await self.store.get_ticket(self.ticket_id)).reviewer(102))
+
+    async def test_comment_review_claims_open_ticket_and_gets_next_push(self):
+        self.add_event("unassigned", 2, "remove")
+        self.client.bump_pr(assignees=())
+        await self.poll(2)
+        self._second_event("reviewed", 3, "comments", "commented")
+        await self.poll(3)
+        await self.sync.drain_outbox_once()
+        ticket = await self.store.get_ticket(self.ticket_id)
+        self.assertEqual([r.user_id for r in ticket.assigned], [102])
+        self.assertIs(ticket.reviewer(102).progress.status, self.mods.models.ReviewStatus.WAITING)
+        self.assertEqual(self.client.calls.count(("add_assignee", "DevB")), 1)
+        self.assertNotIn(("request_reviewer", "DevB"), self.client.calls)
+
+        self.client.push("sha2", at(4))
+        await self.poll(4)
+        await self.poll(5)
+        self.assertEqual([target for target, _ in self.pings], [102])
+        self.assertIn("New commits", self.pings[0][1])
 
     async def test_approval_before_last_removal_does_not_claim_reopened_ticket(self):
         self._second_event("reviewed", 3, "review", "approved")
@@ -656,22 +715,30 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("add_assignee", "DevB"), self.client.calls)
         self.assertNotIn(("request_reviewer", "DevB"), self.client.calls)
 
-    async def test_withdrawal_comment_and_unsolicited_approval_do_not_join(self):
-        gh = self.mods.github_app
-        for index, state in enumerate((None, "commented", "approved")):
-            if state != "approved":
-                await self.request((802, "DevB"))
-                await self.poll(3 + 2 * index)
-                self.assertIsNotNone((await self.store.get_ticket(self.ticket_id)).request(102))
-            await self.request()
-            if state:
-                self.client.timeline.append(gh.TimelineEvent(
-                    "reviewed", gh.GitHubUser(802, "DevB"), at(4 + 2 * index), state, state
-                ))
-            await self.poll(4 + 2 * index)
-            ticket = await self.store.get_ticket(self.ticket_id)
-            self.assertFalse(ticket.review_requests)
-            self.assertIsNone(ticket.reviewer(102))
+    async def test_requested_comment_review_joins_even_with_an_existing_reviewer(self):
+        await self.request((802, "DevB"))
+        await self.poll(3)
+        await self.request()
+        self._second_event("reviewed", 4, "comments", "commented")
+        await self.poll(4)
+        await self.sync.drain_outbox_once()
+        current = await self.store.get_ticket(self.ticket_id)
+        self.assertEqual([r.user_id for r in current.assigned], [101, 102])
+        self.assertFalse(current.review_requests)
+        self.assertIn(("add_assignee", "DevB"), self.client.calls)
+        self.assertNotIn(("request_reviewer", "DevB"), self.client.calls)
+
+    async def test_unsolicited_reviews_do_not_join_after_request_disappears(self):
+        await self.request((802, "DevB"))
+        await self.poll(3)
+        self.assertIsNotNone((await self.store.get_ticket(self.ticket_id)).request(102))
+        await self.request()
+        await self.poll(4)
+        self.assertFalse((await self.store.get_ticket(self.ticket_id)).review_requests)
+        for minute, state in enumerate(("commented", "approved"), start=5):
+            self._second_event("reviewed", minute, state, state)
+            await self.poll(minute)
+            self.assertIsNone((await self.store.get_ticket(self.ticket_id)).reviewer(102))
         await self.join_second()
         self.assertNotIn(("request_reviewer", "DevB"), self.client.calls)
 
@@ -887,6 +954,19 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         await self.poll(7)
         self.assertEqual(len(self.unpinged), 1)
         self.assertIn("DevA (pings disabled), DevB (pings disabled)", self.unpinged[0][1])
+
+    async def test_force_push_retry_still_skips_the_reviewer_who_pushed(self):
+        await self.join_second()
+        self.client.push("sha2", at(5))
+        self.add_event("head_ref_force_pushed", 5, "force")
+        self.fail_pings = True
+        with self.assertLogs(self.mods.github_sync.log, level="ERROR"):
+            await self.poll(5)
+        self.fail_pings = False
+        await self.poll(6)
+        await self.poll(7)
+        self.assertEqual([target for target, _ in self.pings], [102])
+        self.assertIn("force-pushed", self.pings[0][1])
 
     async def test_group_push_retry_does_not_repeat_successful_rereview(self):
         await self.join_second()

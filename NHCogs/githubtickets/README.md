@@ -110,7 +110,7 @@ The available ping behaviors are:
 - Direct then wait pings the selected reviewer immediately and does not fall back to automatic routing
 - Direct then automatic pings the selected reviewer immediately, waits for the direct response time, then starts automatic routing
 
-All eligible GitHub assignees join the ticket during initial sync. If nobody takes it, one eligible earlier approval or request for changes can claim it. The first claim cancels remaining scheduled pings, including direct routing. Individual GitHub `requested_reviewers` on automatic tickets bypass the volunteer window to schedule a direct reviewer ping (falling back to automatic team routing if matched teams exist).
+All eligible GitHub assignees join the ticket during initial sync. If nobody takes it, the bot can assign one eligible reviewer who previously submitted a review with comments, an approval or a request for changes. The first claim cancels remaining scheduled pings, including direct routing. Individual GitHub `requested_reviewers` on automatic tickets bypass the volunteer window to schedule a direct reviewer ping (falling back to automatic team routing if matched teams exist).
 
 ### See your tickets
 
@@ -286,7 +286,7 @@ Lists are sorted alphabetically by Discord username and show the member mention,
 
 ## Ticket controls and two-way GitHub sync
 
-Open tickets show **Assign** and **Decline**. Claimed tickets show **Assign** and **Unassign**. Several people can take the same ticket. **Assigned** shows each person's review status and how long it has lasted. **Review requested** lists eligible linked people individually requested on GitHub, with the time of the request. They move to **Assigned** when they take the ticket, approve or request changes. Withdrawing a request or submitting a comment review removes the request.
+Open tickets show **Assign** and **Decline**. Claimed tickets show **Assign** and **Unassign**. Several people can take the same ticket. **Assigned** shows each person's review status and how long it has lasted. **Review requested** lists eligible linked people individually requested on GitHub, with the time of the request. They move to **Assigned** when they take the ticket or submit a review with comments, an approval or a request for changes. Withdrawing the request removes it without assigning the reviewer.
 
 The first matching row determines the ticket color. Unanswered requests do not affect it.
 
@@ -330,7 +330,7 @@ The cog polls GitHub and respects rate-limit headers, using conditional requests
   - Closing, merging, converting to draft, or removing the `Discord Ticket` label closes and removes the Discord ticket
   - Title changes and requested review team changes update the Discord ticket message
   - Individual GitHub `requested_reviewers` on open tickets schedule direct reviewer pings in the ticket thread for linked eligible participants (respecting `No ping`, `Direct then wait`, active/pending pings, and previous pings or exclusions, and falling back to automatic team routing if matched review teams exist)
-  - Each eligible linked GitHub assignee joins the ticket. Removing one on GitHub removes only that person from **Assigned** and cancels any queued review request for them. An approval or request for changes adds an individually requested reviewer to the assignees on both services. The request must still be active when the review is submitted. A withdrawal or comment review ends it. Other reviewers can claim this way only while nobody is assigned. Removing an assignee overrides earlier reviews, including within the same poll. A qualifying review after removal can claim the ticket again. GitHub timeline order breaks ties within a second
+  - Each eligible linked GitHub assignee joins the ticket. Removing one on GitHub removes only that person from **Assigned** and cancels any queued review request for them. Submitting a review with comments, an approval or a request for changes assigns the reviewer on both services if the ticket is open or the reviewer has an active individual request when they submit. A regular PR conversation comment does not count as a review. Removing an assignee overrides earlier reviews, including within the same poll. A qualifying review after removal can claim the ticket again. GitHub timeline order breaks ties within a second
   - The bot checks reviews from before ticket creation once, when establishing the timeline baseline. Current assignees and newer reviews take priority. For historical reviews the bot skips dismissed reviews, reviewers who declined on Discord and truncated timelines. It does not backfill tickets that already had a baseline before the upgrade
   - Approvals, change requests and review comments ping the linked PR author in the thread. The bot skips bots and self-reviews and combines multiple new reviews from the same person in one poll
   - New commits or force-pushes send one thread message mentioning all assigned reviewers who enabled author push notifications. The bot skips the initial baseline, people who just joined, bot force-pushes and the person who force-pushed. Merging the base branch sends a message only if GitHub confirms that it resolved known conflicts
