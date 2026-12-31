@@ -181,7 +181,6 @@ class _ClaimCandidate:
     historical: bool = False
     requested: bool = False
     ping: bool = False
-    reviewed_at: datetime | None = None
 
 
 def _requests_at_timeline_start(
@@ -258,11 +257,7 @@ def _chronological_claim_candidates(
             already_assigned = any(a.user_id == user.user_id for a in assignees)
             entries.append((
                 len(events) + pos if historical else pos,
-                _ClaimCandidate(
-                    user, queue_assign=not already_assigned, historical=historical,
-                    requested=was_requested and not historical,
-                    reviewed_at=event.occurred_at if not already_assigned and not historical else None,
-                ),
+                _ClaimCandidate(user, not already_assigned, historical, was_requested and not historical),
             ))
 
     entries.extend(_snapshot_assignments(
@@ -373,6 +368,26 @@ def _resolve_synced_teams(
         key=lambda team: (team.name.casefold(), team.team_id),
     )
     return tuple(team.team_id for team in ordered), ", ".join(team.name for team in ordered)
+
+
+def _processed_timeline_ids(
+    events: Sequence[TimelineEvent] | None,
+    previous: tuple[str, ...],
+    *,
+    replay: bool,
+    pending_assignee: bool,
+) -> tuple[str, ...]:
+    """Keep assignment decisions independent of notification retries."""
+    if events is None or (replay and pending_assignee):
+        return previous
+    if not replay:
+        return tuple(event.event_id for event in events[-100:])
+    # All fetched pages will be read again. Keep new force pushes available for delivery.
+    seen = set(previous)
+    return tuple(
+        event.event_id for event in events
+        if event.kind != "head_ref_force_pushed" or event.event_id in seen
+    )
 
 
 def _review_ids_for_cursor(
@@ -1220,8 +1235,8 @@ class GitHubSyncService:
                     if cursor is not None
                     else None
                 ),
-                last_event_ids=(
-                    tuple(event.event_id for event in timeline_events[-100:]) if cursor is not None else ()
+                last_event_ids=_processed_timeline_ids(
+                    timeline_events, (), replay=retry_reviews, pending_assignee=pending_assignee,
                 ),
                 updated_at=now,
                 timeline_page=cursor.last_page if cursor is not None else 1,
@@ -1234,7 +1249,7 @@ class GitHubSyncService:
                 ),
                 initial_reviews_checked=initial_reviews_checked,
                 requested_reviewers=reported_reviewers,
-                replay_requested_ids=() if retry_reviews else None,
+                replay_requested_ids=() if retry_reviews and pending_assignee else None,
             ),
             ticket_id=ticket.ticket_id,
         )
@@ -1699,20 +1714,13 @@ class GitHubSyncService:
         prev_page = sync_state.timeline_page if sync_state is not None else 1
         prev_at = sync_state.last_timeline_at if sync_state is not None else None
         prev_ids = sync_state.last_event_ids if sync_state is not None else ()
+        saved_ids = _processed_timeline_ids(
+            timeline_events, prev_ids, replay=suppress_timeline_advance, pending_assignee=pending_assignee,
+        )
         if suppress_timeline_advance:
-            saved_etag, saved_page, saved_ids, saved_at = (
-                prev_etag,
-                prev_page,
-                prev_ids,
-                prev_at,
-            )
+            saved_etag, saved_page, saved_at = prev_etag, prev_page, prev_at
         else:
             saved_etag, saved_page = timeline_etag, timeline_page
-            saved_ids = (
-                tuple(event.event_id for event in timeline_events[-100:])
-                if timeline_events is not None
-                else prev_ids
-            )
             saved_at = (
                 max((event.occurred_at for event in timeline_events), default=prev_at or now)
                 if timeline_events is not None
@@ -1741,7 +1749,7 @@ class GitHubSyncService:
             ),
             initial_reviews_checked=initial_reviews_checked,
             requested_reviewers=requested_reviewers,
-            replay_requested_ids=prior_requests if suppress_timeline_advance else None,
+            replay_requested_ids=prior_requests if pending_assignee else None,
         )
 
     async def _resolve_pr_author_profile(self, ticket: Ticket) -> Profile | None:
@@ -2521,7 +2529,6 @@ class GitHubSyncService:
                 requested=change.requested,
                 expected_request=ticket.request(member_id),
                 ping=change.ping,
-                reviewed_at=change.reviewed_at,
             )
             if result.success:
                 claimed.add(member_id)

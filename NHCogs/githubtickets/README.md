@@ -110,7 +110,7 @@ The available ping behaviors are:
 - Direct then wait pings the selected reviewer immediately and does not fall back to automatic routing
 - Direct then automatic pings the selected reviewer immediately, waits for the direct response time, then starts automatic routing
 
-All eligible GitHub assignees join the ticket during initial sync. If nobody takes it, one eligible earlier approval or request for changes can claim it. The first claim cancels remaining scheduled pings, including direct routing. Individual GitHub `requested_reviewers` on automatic tickets bypass the volunteer window to schedule a direct reviewer ping (falling back to automatic team routing if matched teams exist).
+All eligible GitHub assignees join the ticket during initial sync. If nobody takes it, the bot can assign one eligible reviewer who previously submitted a review with comments, an approval or a request for changes. The first claim cancels remaining scheduled pings, including direct routing. Individual GitHub `requested_reviewers` on automatic tickets bypass the volunteer window to schedule a direct reviewer ping (falling back to automatic team routing if matched teams exist).
 
 ### See your tickets
 
@@ -286,7 +286,7 @@ Lists are sorted alphabetically by Discord username and show the member mention,
 
 ## Ticket controls and two-way GitHub sync
 
-Open tickets show **Assign** and **Decline**. Claimed tickets show **Assign** and **Unassign**. Several people can take the same ticket. **Assigned** shows each person's review status and how long it has lasted. **Review requested** lists eligible linked people individually requested on GitHub, with the time of the request. They move to **Assigned** when they take the ticket, approve or request changes. Withdrawing a request or submitting a comment review removes the request.
+Open tickets show **Assign** and **Decline**. Claimed tickets show **Assign** and **Unassign**. Several people can take the same ticket. **Assigned** shows each person's review status and how long it has lasted. **Review requested** lists eligible linked people individually requested on GitHub, with the time of the request. They move to **Assigned** when they take the ticket or submit a review with comments, an approval or a request for changes. Withdrawing the request removes it without assigning the reviewer.
 
 The first matching row determines the ticket color. Unanswered requests do not affect it.
 

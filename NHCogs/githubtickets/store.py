@@ -5490,7 +5490,7 @@ class GitHubTicketsStore(SQLiteStore):
                     state.timeline_etag,
                     max(1, state.timeline_page),
                     _serialize_optional_datetime(state.last_timeline_at),
-                    json.dumps(list(state.last_event_ids[-100:]), separators=(",", ":")),
+                    json.dumps(state.last_event_ids, separators=(",", ":")),
                     json.dumps(
                         sorted(set(state.observed_assignee_ids)), separators=(",", ":")
                     ),

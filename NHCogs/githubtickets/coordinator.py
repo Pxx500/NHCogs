@@ -25,7 +25,6 @@ from .github_sync import match_active_review_teams
 from .models import (
     AssignedReviewer,
     DuplicateTicketError,
-    ExclusionReason,
     NewTicket,
     NextAction,
     PingReservation,
@@ -466,7 +465,6 @@ class TicketCoordinator:
         respect_exclusions: bool = False,
         requested: bool = False,
         expected_request: RequestedReviewer | None = None,
-        reviewed_at: datetime | None = None,
         ping: bool = False,
     ) -> TicketResult:
         async with self._ticket_lock(ticket_id):
@@ -479,14 +477,6 @@ class TicketCoordinator:
             if expected_request is not None and ticket.request(user_id) != expected_request:
                 return TicketResult(False, INACTIVE_TICKET)
             if queue_github_assign and ticket.assigned and not requested:
-                return TicketResult(False, INACTIVE_TICKET)
-            # Retrying a failed notification can replay a review after Discord Unassign.
-            if reviewed_at is not None and any(
-                item.user_id == user_id
-                and item.reason is ExclusionReason.UNASSIGNED
-                and item.created_at > reviewed_at
-                for item in await self._store.list_exclusions(ticket_id)
-            ):
                 return TicketResult(False, INACTIVE_TICKET)
             return await self._claim(
                 ticket,
