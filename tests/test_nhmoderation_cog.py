@@ -22,11 +22,12 @@ from tests.harness import (
 def loaded_nhmoderation():
     with TemporaryDirectory() as directory:
         with _isolated_honeypot_modules(Path(directory)):
+            shared = {"NHCogs.audit_matching", "NHCogs.operational_errors", "NHCogs.ranked_donut_chart"}
             names = [
                 name
                 for name in sys.modules
                 if name.startswith("NHCogs.nhmoderation")
-                or name in {"NHCogs.operational_errors", "NHCogs.ranked_donut_chart"}
+                or name in shared
             ]
             previous = {name: sys.modules[name] for name in names}
             for name in names:
@@ -35,10 +36,7 @@ def loaded_nhmoderation():
                 yield importlib.import_module("NHCogs.nhmoderation.nhmoderation")
             finally:
                 for name in list(sys.modules):
-                    if name.startswith("NHCogs.nhmoderation") or name in {
-                        "NHCogs.operational_errors",
-                        "NHCogs.ranked_donut_chart",
-                    }:
+                    if name.startswith("NHCogs.nhmoderation") or name in shared:
                         sys.modules.pop(name, None)
                 sys.modules.update(previous)
 

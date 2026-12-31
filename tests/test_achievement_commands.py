@@ -2044,53 +2044,108 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             notice="Source message is unavailable"
         )
 
-    async def test_audit_notification_pings_human_actor_in_alert_channel(self):
-        human = SimpleNamespace(id=42, bot=False, send=mock.AsyncMock())
-        entries = (
-            SimpleNamespace(
-                target=SimpleNamespace(id=10),
-                user=SimpleNamespace(bot=True),
-                created_at=nhmisc.datetime.now(nhmisc.timezone.utc),
-            ),
-            SimpleNamespace(
-                target=SimpleNamespace(id=10),
-                user=human,
-                created_at=nhmisc.datetime.now(nhmisc.timezone.utc),
-            ),
+    async def _manual_role_change(self, added, removed, entries, *, can_read=True):
+        action = SimpleNamespace(member_role_update=object())
+        guild = SimpleNamespace(
+            id=1, me=SimpleNamespace(guild_permissions=SimpleNamespace(view_audit_log=can_read))
         )
+
+        def member(role_ids):
+            return SimpleNamespace(
+                id=10, bot=False, guild=guild, roles=[SimpleNamespace(id=r) for r in role_ids]
+            )
+
+        before, after = member(removed), member(added)
+        cog = object.__new__(nhmisc.NHMisc)
+        cog._achievement_store = SimpleNamespace(
+            is_bootstrapped=mock.AsyncMock(return_value=True),
+            list_definitions=mock.AsyncMock(return_value=(nhmisc.SOLO_GATER_DEFINITION,)),
+            projected_users_for_boolean=mock.AsyncMock(
+                return_value=(10,) if nhmisc.SOLO_GATER_DEFINITION.role_id in removed else ()
+            ),
+            get_gate_projection=mock.AsyncMock(return_value=0),
+        )
+        cog._authorized_gate_role_edits = {}
+        cog._audit_log_tasks = set()
+        cog._edit_achievement_roles = mock.AsyncMock(return_value=True)
+        cog._restore_gate_projection = mock.AsyncMock(return_value=True)
+        cog._send_guild_alert = mock.AsyncMock(return_value=True)
 
         async def audit_logs(**_kwargs):
-            for entry in entries:
-                yield entry
+            for actor, grants, revokes in entries:
+                yield SimpleNamespace(
+                    guild=guild, target=after, action=action.member_role_update,
+                    user_id=actor.id, user=actor,
+                    created_at=nhmisc.datetime.now(nhmisc.timezone.utc),
+                    before=member(revokes), after=member(grants),
+                )
 
-        guild = SimpleNamespace(
-            id=1,
-            me=SimpleNamespace(
-                guild_permissions=SimpleNamespace(view_audit_log=True)
-            ),
-            audit_logs=audit_logs,
-        )
-        cog = object.__new__(nhmisc.NHMisc)
+        guild.audit_logs = mock.Mock(side_effect=audit_logs)
         cog.bot = SimpleNamespace()
-        cog._send_guild_alert = mock.AsyncMock(return_value=True)
-        previous_action = getattr(nhmisc.discord, "AuditLogAction", None)
-        nhmisc.discord.AuditLogAction = SimpleNamespace(member_role_update=object())
-        try:
-            with mock.patch.object(nhmisc.asyncio, "sleep", mock.AsyncMock()):
-                await cog._notify_unauthorized_gate_actor(guild, 10)
-        finally:
-            if previous_action is None:
-                del nhmisc.discord.AuditLogAction
-            else:
-                nhmisc.discord.AuditLogAction = previous_action
+        with (
+            mock.patch.object(nhmisc.discord, "AuditLogAction", action, create=True),
+            mock.patch.object(nhmisc.asyncio, "sleep", mock.AsyncMock()),
+        ):
+            await cog.on_achievement_member_update(before, after)
+            await asyncio.gather(*cog._audit_log_tasks)
+        return cog, after
 
-        human.send.assert_not_awaited()
-        cog._send_guild_alert.assert_awaited_once_with(
-            guild,
-            "<@42> Gate roles must be changed through the bot. "
-            "Your manual role change was automatically reverted",
-            ping_user=human,
-        )
+    async def test_manual_achievement_changes_ping_only_the_matching_editor(self):
+        human = SimpleNamespace(id=42, bot=False)
+        other = SimpleNamespace(id=43, bot=False)
+        bot = SimpleNamespace(id=44, bot=True)
+        solo = nhmisc.SOLO_GATER_DEFINITION.role_id
+        for added, removed in (((solo,), ()), ((), (solo,))):
+            with self.subTest(added=added):
+                cog, member = await self._manual_role_change(added, removed, [
+                    (bot, removed, added), (other, (123,), ()),
+                    (other, removed, added), (human, added, removed),
+                ])
+                cog._edit_achievement_roles.assert_awaited_once_with(
+                    member.guild, member, add_role_ids=removed, remove_role_ids=added,
+                    reason="Revert unauthorized achievement role change",
+                )
+                restored, warning = cog._send_guild_alert.await_args_list
+                self.assertNotIn("ping_user", restored.kwargs)
+                self.assertIs(warning.kwargs["ping_user"], human)
+                self.assertIn("<@42>", warning.args[1])
+                self.assertIn("achievement", warning.args[1].lower())
+
+    async def test_manual_gate_change_still_pings_the_moderator_once(self):
+        human = SimpleNamespace(id=42, bot=False)
+        gate = (nhmisc.GATE_TIER_ROLE_IDS[0],)
+        cog, _ = await self._manual_role_change(gate, (), [(human, gate, ())])
+        cog._restore_gate_projection.assert_awaited_once()
+        _, warning = cog._send_guild_alert.await_args_list
+        self.assertIs(warning.kwargs["ping_user"], human)
+        self.assertIn("<@42> Gate roles", warning.args[1])
+
+    async def test_combined_gate_and_solo_edit_warns_once(self):
+        human = SimpleNamespace(id=42, bot=False)
+        roles = (nhmisc.GATE_TIER_ROLE_IDS[0], nhmisc.SOLO_GATER_DEFINITION.role_id)
+        cog, _ = await self._manual_role_change(roles, (), [(human, roles, ())])
+        cog._restore_gate_projection.assert_awaited_once()
+        cog._edit_achievement_roles.assert_awaited_once()
+        _, warning = cog._send_guild_alert.await_args_list
+        self.assertIs(warning.kwargs["ping_user"], human)
+
+    async def test_no_ping_when_audit_evidence_is_inconclusive(self):
+        solo = (nhmisc.SOLO_GATER_DEFINITION.role_id,)
+        human = SimpleNamespace(id=42, bot=False)
+        other = SimpleNamespace(id=43, bot=False)
+        bot = SimpleNamespace(id=44, bot=True)
+        for entries, can_read in (
+            ([(human, solo, ())], False),
+            ([(bot, solo, ())], True),
+            ([(human, (), solo)], True),
+            ([(human, solo, ()), (other, solo, ())], True),
+        ):
+            with self.subTest(entries=entries, can_read=can_read):
+                cog, member = await self._manual_role_change(solo, (), entries, can_read=can_read)
+                cog._send_guild_alert.assert_awaited_once()
+                self.assertNotIn("ping_user", cog._send_guild_alert.await_args.kwargs)
+                if not can_read:
+                    member.guild.audit_logs.assert_not_called()
 
     async def test_guild_alert_enables_only_requested_user_mention(self):
         guild = SimpleNamespace(id=1)
@@ -2117,46 +2172,6 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(allowed_mentions.everyone)
         self.assertFalse(allowed_mentions.roles)
         self.assertFalse(allowed_mentions.replied_user)
-
-    async def test_manual_solo_role_addition_is_reverted_from_database_state(self):
-        default_role = SimpleNamespace(id=0)
-        solo_role = SimpleNamespace(id=nhmisc.SINGLEPLAYER_GATE_COMPLETED_ROLE_ID)
-        guild = SimpleNamespace(id=1)
-        before = SimpleNamespace(
-            id=10,
-            bot=False,
-            guild=guild,
-            roles=(default_role,),
-        )
-        after = SimpleNamespace(
-            id=10,
-            bot=False,
-            guild=guild,
-            roles=(default_role, solo_role),
-        )
-        store = SimpleNamespace(
-            is_bootstrapped=mock.AsyncMock(return_value=True),
-            list_definitions=mock.AsyncMock(
-                return_value=(nhmisc.SOLO_GATER_DEFINITION,)
-            ),
-            projected_users_for_boolean=mock.AsyncMock(return_value=()),
-        )
-        cog = object.__new__(nhmisc.NHMisc)
-        cog.bot = SimpleNamespace()
-        cog._achievement_store = store
-        cog._authorized_gate_role_edits = {}
-        cog._edit_achievement_roles = mock.AsyncMock()
-        cog._send_guild_alert = mock.AsyncMock(return_value=True)
-
-        await cog.on_achievement_member_update(before, after)
-
-        cog._edit_achievement_roles.assert_awaited_once_with(
-            guild,
-            after,
-            add_role_ids=(),
-            remove_role_ids=(nhmisc.SINGLEPLAYER_GATE_COMPLETED_ROLE_ID,),
-            reason="Revert unauthorized achievement role change",
-        )
 
     async def test_pending_solo_award_allows_gate_increment_role_event(self):
         default_role = SimpleNamespace(id=0)
@@ -2190,6 +2205,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         await cog.on_achievement_member_update(before, after)
 
         cog._edit_achievement_roles.assert_not_awaited()
+        cog._send_guild_alert.assert_not_awaited()
 
     async def test_deleted_achievement_role_is_unbound_without_losing_awards(self):
         guild = SimpleNamespace(id=1)

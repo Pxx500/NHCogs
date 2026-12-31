@@ -408,6 +408,11 @@ result as CSV, or as a ZIP when needed. The command requires a complete member c
 is unavailable in channels visible to `@everyone`. Attach missing proofs with
 `achievement proof <message_link>` or Apps → Achievements → Add Gate Proof.
 
+The bot reverts manual additions and removals of Gate tiers and bound achievement
+roles that disagree with the stored awards. It reports the correction in the
+`[p]nhmisc log alert` channel. With View Audit Log, it also pings the moderator there
+when the recent audit entries identify one human editor for that exact role change.
+
 Gate increments, proof attachments and revokes, achievement grants and revokes,
 achievement definition changes, and role binding changes are recorded in the configured
 moderator action channel. Technical failures use the shared `[p]nhcogs errors`
