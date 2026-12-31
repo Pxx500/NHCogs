@@ -350,7 +350,7 @@ class TierDistributionCommandTests(RoleAnalyticsCommandTestCase):
             description,
         )
         self.assertIn(
-            "<:mvTier:757571761159012383> — **1 Player** (33.3%)",
+            "<:mvTier:1588283244330225904> — **1 Player** (33.3%)",
             description,
         )
         self.assertTrue(
