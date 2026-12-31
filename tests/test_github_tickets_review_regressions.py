@@ -1291,7 +1291,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(pings), 2)
                     self.assertEqual(pings[0][1], 103)
                     self.assertIn("DevB", pings[0][2])
-                    self.assertIn("review comments", pings[0][2])
+                    self.assertIn("review with comments", pings[0][2])
                     self.assertIn("pullrequestreview-b2", pings[0][2])
                     self.assertEqual(pings[1][1], 103)
                     self.assertIn("DevA", pings[1][2])
@@ -1676,13 +1676,12 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     store.close()
 
-    async def test_pre_creation_review_flag_survives_ping_retry_and_manual_claim(self):
+    async def test_review_ping_retry_respects_manual_unassignment(self):
         now = datetime(2026, 12, 23, 2, 14, tzinfo=timezone.utc)
-        # 1. Failed comment activity ping on initial poll must not re-enable historical reviews.
         with tempfile.TemporaryDirectory() as tmp:
             with isolated_githubtickets_modules(Path(tmp)) as mods:
                 gh = mods.github_app
-                store, client, coordinator, sync, _support, _clock = await self._make_env(
+                store, client, coordinator, sync, _support, clock = await self._make_env(
                     mods, Path(tmp), now
                 )
                 fail_ping = {"fail": True}
@@ -1712,18 +1711,29 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(res.success)
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
                     assert ticket is not None
+                    clock[0] = now + timedelta(seconds=2)
                     await sync.poll_active_tickets_once()
-                    self.assertEqual([r.user_id for r in (await store.get_ticket(ticket.ticket_id)).assigned], [101])
+                    self.assertEqual([r.user_id for r in (await store.get_ticket(ticket.ticket_id)).assigned], [102])
 
                     fail_ping["fail"] = False
-                    await coordinator.unassign(ticket.ticket_id, mods.coordinator.TicketActor(101, True, False))
+                    clock[0] += timedelta(seconds=1)
+                    removed = await coordinator.unassign(ticket.ticket_id, mods.coordinator.TicketActor(102, True, False))
+                    self.assertTrue(removed.success)
                     await sync.drain_outbox_once()
                     await sync.poll_active_tickets_once()
                     self.assertEqual((await store.get_ticket(ticket.ticket_id)).state, mods.models.TicketState.OPEN)
+                    # A new review can claim the ticket again after the manual removal.
+                    clock[0] += timedelta(seconds=1)
+                    client.timeline.append(
+                        gh.TimelineEvent("reviewed", gh.GitHubUser(802, "DevB"), clock[0], "post-d", "commented")
+                    )
+                    await sync.poll_active_tickets_once()
+                    self.assertIsNotNone((await store.get_ticket(ticket.ticket_id)).reviewer(102))
                 finally:
                     store.close()
 
-        # 2. Manual claim before initial poll consumes historical reviews so unassign stays OPEN.
+    async def test_manual_claim_before_initial_poll_consumes_historical_reviews(self):
+        now = datetime(2026, 12, 23, 2, 14, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as tmp:
             with isolated_githubtickets_modules(Path(tmp)) as mods:
                 gh = mods.github_app
@@ -1916,6 +1926,8 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 client.timeline.append(gh.TimelineEvent("unassigned", actor, now, "removed"))
                 await sync.poll_labeled_pull_requests_once()
                 self.assertEqual(len(attempts), 2)
+                await sync.drain_outbox_once()
+                self.assertEqual(client.calls.count(("add_assignee", "DevB")), 1)
                 self.assertTrue(await sync.poll_active_tickets_once())
                 self.assertTrue(await sync.poll_active_tickets_once())
                 self.assertEqual(attempts[2:], [attempts[0]])

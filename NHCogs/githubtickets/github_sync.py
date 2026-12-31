@@ -77,7 +77,7 @@ _OUTBOX_BASE_BACKOFF_SECONDS = 5.0
 _OUTBOX_MAX_BACKOFF_SECONDS = 300.0
 _OUTBOX_RATE_LIMIT_FLOOR_SECONDS = 60.0
 _MAX_NOTIFIED_REVIEW_IDS = 200
-_CLAIMING_REVIEW_STATES = frozenset({"approved", "changes_requested"})
+_CLAIMING_REVIEW_STATES = frozenset({"approved", "changes_requested", "commented"})
 _REVIEW_ACTIVITY_PRIORITY = {
     "commented": 1,
     "approved": 2,
@@ -181,6 +181,7 @@ class _ClaimCandidate:
     historical: bool = False
     requested: bool = False
     ping: bool = False
+    reviewed_at: datetime | None = None
 
 
 def _requests_at_timeline_start(
@@ -242,7 +243,7 @@ def _chronological_claim_candidates(
         elif event.kind == "review_request_removed":
             requested.discard(user.user_id)
         elif event.kind == "reviewed":
-            # A comment consumes the request too, even though it cannot claim.
+            # Only the first submitted review can use this request.
             was_requested = user.user_id in requested
             requested.discard(user.user_id)
             historical = event.occurred_at < ticket.created_at
@@ -257,7 +258,11 @@ def _chronological_claim_candidates(
             already_assigned = any(a.user_id == user.user_id for a in assignees)
             entries.append((
                 len(events) + pos if historical else pos,
-                _ClaimCandidate(user, not already_assigned, historical, was_requested and not historical),
+                _ClaimCandidate(
+                    user, queue_assign=not already_assigned, historical=historical,
+                    requested=was_requested and not historical,
+                    reviewed_at=event.occurred_at if not already_assigned and not historical else None,
+                ),
             ))
 
     entries.extend(_snapshot_assignments(
@@ -2516,6 +2521,7 @@ class GitHubSyncService:
                 requested=change.requested,
                 expected_request=ticket.request(member_id),
                 ping=change.ping,
+                reviewed_at=change.reviewed_at,
             )
             if result.success:
                 claimed.add(member_id)
