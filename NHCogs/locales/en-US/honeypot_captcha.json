@@ -31,7 +31,7 @@
   "commands.test_check_ready_the_member_can_use": "Test check ready. The member can use Verify",
   "commands.test_not_started": "The CAPTCHA test couldn't start. Please try again shortly",
   "commands.positive_count": "Enter a whole number of CAPTCHA rounds greater than zero",
-  "commands.test_registered": "CAPTCHA test ready · Rounds required: {count}\nThe member can use Verify to start",
+  "commands.test_registered": "CAPTCHA test ready · Rounds required: {count}\nThe member has 24 hours to finish the test using Verify",
   "commands.test_is_in_dry_run_mode_no": "Test is in dry-run mode. No role changes were made",
   "commands.the_check_couldn_t_be_resolved_review": "The check couldn't be resolved. Review the current restriction",
   "commands.the_check_is_resolved_but_an_independent": "The check is resolved, but an independent restriction remains",

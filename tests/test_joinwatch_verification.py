@@ -738,6 +738,178 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await runtime.owner.close()
 
+    async def test_test_deadline_is_one_day_and_does_not_follow_the_ban_timer(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            rt = _runtime(hp)
+            self.addAsyncCleanup(rt.owner.close)
+            active = rt.raw["joinwatch_pending_roles"]
+            active.clear()
+            rt.member.roles.clear()
+            await rt.owner.enroll_test(rt.member, count=3)
+            deadline = datetime.fromisoformat(active["20"]["applied_at"]) + timedelta(days=1)
+            self.assertEqual(active["20"]["expires_at"], deadline.isoformat())
+            await hp.joinwatch_state.reschedule_pending_roles(rt.cog, rt.member.guild, 60, 10)
+            await rt.owner.enroll_test(rt.member)
+            self.assertEqual(active["20"]["expires_at"], deadline.isoformat())
+            question = await _question(rt, now=deadline - timedelta(seconds=1))
+            self.assertEqual(question.status, "question")
+            answer = active["20"]["challenge"][0]["answer"]
+            result = await rt.owner.submit(rt.member, question.session_id, 0, answer, now=deadline)
+            self.assertEqual(result.status, "test_expired")
+            self.assertEqual((await rt.owner.start(rt.member, now=deadline)).status, "test_expired")
+            self.assertEqual(active["20"]["stage"], 0)
+
+    async def test_expired_test_releases_role_without_punishment_and_updates_log(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            rt, channel, alert = _test_alert_runtime(hp)
+            self.addAsyncCleanup(rt.owner.close)
+            rt.member.guild.ban = mock.AsyncMock()
+            rt.member.kick = mock.AsyncMock()
+            active = rt.raw["joinwatch_pending_roles"]
+            with mock.patch.object(hp.discord, "Embed", _Embed), mock.patch.object(
+                hp.discord, "Color", SimpleNamespace(orange=lambda: 1)
+            ):
+                await rt.owner.enroll_test(rt.member, count=3)
+                active["20"].update(
+                    applied_at=(rt.now - timedelta(days=1)).isoformat(), expires_at=rt.now.isoformat()
+                )
+                await hp.joinwatch.joinwatch_auto_role_loop(rt.cog)
+                await hp.joinwatch.joinwatch_auto_role_loop(rt.cog)
+            self.assertNotIn("20", active)
+            self.assertNotIn("20", rt.raw["joinwatch_verified_members"])
+            rt.member.remove_roles.assert_awaited_once()
+            rt.member.guild.ban.assert_not_awaited()
+            rt.member.kick.assert_not_awaited()
+            channel.send.assert_awaited_once()
+            alert.edit.assert_awaited_once()
+            fields = {f.name: f.value for f in alert.edit.await_args.kwargs["embed"].fields}
+            self.assertIn("expired", fields["CAPTCHA:"].lower())
+            history = await rt.owner.export_history(10)
+            self.assertEqual(history["incidents"][0]["outcome"], "expired")
+
+    async def test_expired_test_retries_removal_and_never_grants_verification(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            rt = _runtime(hp)
+            self.addAsyncCleanup(rt.owner.close)
+            active = rt.raw["joinwatch_pending_roles"]
+            active["20"].update(test=True, applied_at=(rt.now - timedelta(days=2)).isoformat())
+            rt.cog._missing_role_assignment_permission.return_value = "missing"
+            await rt.owner.restore()
+            self.assertEqual(active["20"]["completion_outcome"], "expired")
+            self.assertEqual((await rt.owner.start(rt.member)).status, "test_expired")
+            rt.cog._missing_role_assignment_permission.return_value = None
+            await hp.joinwatch.joinwatch_auto_role_loop(rt.cog)
+            rt.member.remove_roles.assert_awaited_once()
+            self.assertNotIn("20", active)
+            self.assertFalse(rt.raw["joinwatch_verified_members"])
+
+    async def test_interrupted_test_expires_whether_or_not_discord_applied_the_role(self):
+        for role_state in ("absent", "applied", "manual"):
+            with self.subTest(role_state=role_state), TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+                rt = _runtime(hp)
+                self.addAsyncCleanup(rt.owner.close)
+                rt.raw["joinwatch_pending_roles"].clear()
+                rt.member.roles.clear()
+                apply = rt.member.add_roles.side_effect
+                error = hp.discord.HTTPException("uncertain role assignment")
+                error.status = 503
+                rt.member.add_roles.side_effect = error
+                first = await rt.owner.enroll_test(rt.member)
+                self.assertEqual(first.status, "error")
+                pending = rt.raw["joinwatch_pending_role_assignments"]
+                if role_state != "absent":
+                    rt.member.roles.append(rt.role)
+                if role_state == "manual":
+                    await hp.joinwatch_state.mark_manual_role_reason(rt.cog, rt.member, {rt.role.id})
+                await rt.owner.restore()
+                self.assertEqual((await rt.owner.eligibility(rt.member)).status, "pending")
+                pending["20"]["expires_at"] = rt.now.isoformat()
+                await hp.joinwatch.joinwatch_auto_role_loop(rt.cog)
+                self.assertFalse(pending)
+                self.assertFalse(rt.raw["joinwatch_pending_roles"])
+                self.assertFalse(rt.raw["joinwatch_verified_members"])
+                self.assertEqual(rt.member.remove_roles.await_count, int(role_state == "applied"))
+                if role_state != "manual":
+                    rt.member.add_roles.side_effect = apply
+                    retry = await rt.owner.enroll_test(rt.member)
+                    self.assertEqual(retry.status, "enrolled")
+                    self.assertNotEqual(first.incident_id, retry.incident_id)
+
+    async def test_startup_retries_interrupted_test_cleanup_after_role_error(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            rt = _runtime(hp)
+            self.addAsyncCleanup(rt.owner.close)
+            active = rt.raw["joinwatch_pending_roles"]
+            pending = rt.raw["joinwatch_pending_role_assignments"]
+            pending["20"] = dict(active["20"], test=True, source="test", verification_state="enrolling",
+                                 history={"enrolled_at": (rt.now - timedelta(days=2)).isoformat()})
+            active.clear()
+            rt.cog._missing_role_assignment_permission.return_value = "missing"
+            await rt.owner.restore()
+            self.assertFalse(pending)
+            self.assertEqual(active["20"]["completion_outcome"], "expired")
+            rt.cog._missing_role_assignment_permission.return_value = None
+            await hp.joinwatch.joinwatch_auto_role_loop(rt.cog)
+            rt.member.remove_roles.assert_awaited_once()
+            self.assertFalse(active)
+
+    async def test_interrupted_test_never_overwrites_a_newer_real_check(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            rt = _runtime(hp)
+            self.addAsyncCleanup(rt.owner.close)
+            pending = rt.raw["joinwatch_pending_role_assignments"]
+            pending["20"] = dict(rt.raw["joinwatch_pending_roles"]["20"], test=True, source="test",
+                                 incident_id="old", verification_state="enrolling",
+                                 history={"enrolled_at": (rt.now - timedelta(days=2)).isoformat()})
+            await rt.owner.restore()
+            self.assertFalse(pending)
+            self.assertEqual(rt.raw["joinwatch_pending_roles"]["20"]["incident_id"], "incident")
+            rt.member.remove_roles.assert_not_awaited()
+
+    async def test_expired_test_dry_run_does_not_count_every_tick(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            rt = _runtime(hp)
+            self.addAsyncCleanup(rt.owner.close)
+            active = rt.raw["joinwatch_pending_roles"]
+            active["20"].update(test=True, expires_at=rt.now.isoformat())
+            rt.raw["dry_run"] = True
+            rt.cog._punitive_effect_allowed.return_value = False
+            for _ in range(3):
+                await rt.owner.settle_history(rt.member.guild)
+            rt.cog._punitive_effect_allowed.assert_not_awaited()
+            rt.member.remove_roles.assert_not_awaited()
+            rt.raw["dry_run"] = False
+            rt.cog._punitive_effect_allowed.return_value = True
+            await rt.owner.settle_history(rt.member.guild)
+            rt.member.remove_roles.assert_awaited_once()
+            self.assertFalse(active)
+
+    async def test_old_test_without_start_gets_one_day_only_once(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            rt = _runtime(hp)
+            self.addAsyncCleanup(rt.owner.close)
+            active = rt.raw["joinwatch_pending_roles"]
+            active["20"].update(test=True, expires_at=(rt.now - timedelta(days=2)).isoformat())
+            await rt.owner.restore()
+            start = datetime.fromisoformat(active["20"]["applied_at"])
+            self.assertGreaterEqual(start, rt.now)
+            self.assertLessEqual(start, datetime.now(timezone.utc))
+            await rt.owner.restore()
+            self.assertEqual(active["20"]["applied_at"], start.isoformat())
+            self.assertEqual(active["20"]["expires_at"], (start + timedelta(days=1)).isoformat())
+
+    async def test_startup_expires_old_test_without_lifting_manual_role(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            rt = _runtime(hp)
+            self.addAsyncCleanup(rt.owner.close)
+            active = rt.raw["joinwatch_pending_roles"]
+            active["20"].update(test=True, applied_at=(rt.now - timedelta(days=2)).isoformat(),
+                                manual_role_reasons=[rt.role.id])
+            await rt.owner.restore()
+            self.assertNotIn("20", active)
+            rt.member.remove_roles.assert_not_awaited()
+            self.assertIn(rt.role, rt.member.roles)
+
     async def test_exhausted_test_releases_only_test_role_and_edits_original_alert(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
             rt, channel, alert = _test_alert_runtime(hp)
@@ -853,7 +1025,9 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     channel.send.assert_awaited_once()
                     started = channel.send.await_args.kwargs["embed"]
                     self.assertIn("test", started.title.lower())
-                    self.assertFalse(any("until" in field.value for field in started.fields))
+                    expires = runtime.raw["joinwatch_pending_roles"]["20"]["expires_at"]
+                    timestamp = int(datetime.fromisoformat(expires).timestamp())
+                    self.assertTrue(any(f"until <t:{timestamp}:R>" in field.value for field in started.fields))
                     self.assertIn("<@99>", [field.value for field in started.fields])
                     await runtime.owner.close()
                     runtime.owner = runtime.module.JoinwatchVerification(runtime.cog)

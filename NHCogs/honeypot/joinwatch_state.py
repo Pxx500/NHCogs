@@ -255,6 +255,12 @@ def sanction_request_id(incident, member_id, action):
     return f"honeypot:joinwatch:{incident['incident_id']}:{member_id}:{action}"
 
 
+def test_expired(entry, now: datetime) -> bool:
+    if not entry.get("test") or not entry.get("expires_at"):
+        return False
+    return datetime.fromisoformat(entry["expires_at"]) <= now
+
+
 def select_due_joinwatch_assignments(
     *,
     now: datetime,
@@ -275,6 +281,7 @@ def select_due_joinwatch_assignments(
             active = pending_roles.get(member_key)
             if isinstance(data, dict) and (
                 data.get("verification_state") == "enrolling"
+                or test_expired(data, now)
                 or (data.get("source") in ("wave", "test", "manual", "raid") and (
                     not isinstance(active, dict) or active.get("incident_id") != data.get("incident_id")
                 ))
@@ -416,6 +423,8 @@ async def store_pending_role(
     incident: typing.Mapping[str, typing.Any] | None = None,
 ) -> None:
     pending_role = dict(incident or {})
+    if pending_role.get("test") and pending_role.get("applied_at"):
+        applied_at = datetime.fromisoformat(pending_role["applied_at"])
     pending_role.update(
         {
             "role_id": role_id,
@@ -448,8 +457,12 @@ async def delete_pending_role(cog, guild: discord.Guild, member_id: int | str, *
 
 
 async def mark_manual_role_reason(cog, member, role_ids, *, remove=False) -> set[int]:
-    current = await read_row(cog, member.guild, member.id, "pending_role")
+    rows = await rows_for_member(cog, member.guild, member.id)
+    kind = "pending_role" if "pending_role" in rows else "pending_assignment"
+    current = rows.get(kind)
     if current is None or current.get("role_id") not in role_ids:
+        return set()
+    if kind == "pending_assignment" and not current.get("test"):
         return set()
     reasons = set(current.get("manual_role_reasons", []))
     added = {current["role_id"]} - reasons
@@ -458,7 +471,7 @@ async def mark_manual_role_reason(cog, member, role_ids, *, remove=False) -> set
     else:
         reasons.add(current["role_id"])
     current["manual_role_reasons"] = sorted(reasons)
-    await write_row(cog, member.guild, member.id, "pending_role", current)
+    await write_row(cog, member.guild, member.id, kind, current)
     return added
 
 
@@ -641,7 +654,7 @@ async def reschedule_pending_roles(
             continue
         async with member_lock(cog, guild.id, member_id):
             data = await read_row(cog, guild, member_id, "pending_role")
-            if data is None:
+            if data is None or data.get("test"):
                 continue
             try:
                 role_id = int(data["role_id"])

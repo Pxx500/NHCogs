@@ -717,6 +717,9 @@ async def joinwatch_auto_role_loop(cog) -> None:
             owner = getattr(cog, "_joinwatch_verification", None)
             if owner is not None:
                 if not await owner.prepare_timers(guild):
+                    # An unavailable Verify panel delays enforcement, never test cleanup.
+                    if not getattr(guild, "unavailable", False):
+                        await owner.settle_history(guild, tests_only=True)
                     continue
                 await owner.settle_history(guild)
             guild_settings = await read_guild_settings(
@@ -802,10 +805,12 @@ async def _on_member_join_locked(cog, member: discord.Member, *, raid_join=False
         return
     if not guild_settings.joinwatch_enabled and existing_incident is None:
         return
+    now = datetime.now(timezone.utc)
+    if existing_incident and joinwatch_state.test_expired(existing_incident, now):
+        return
     if not (existing_incident and existing_incident.get("test")):
         await cog._increment_stat(member.guild, "joinwatch_total_joins")
     channel = cog._get_text_channel_or_thread(member.guild, guild_settings.joinwatch_channel)
-    now = datetime.now(timezone.utc)
     min_age = timedelta(hours=guild_settings.joinwatch_min_age_hours)
     if member.created_at > now - min_age or existing_incident is not None:
         if member.created_at > now - min_age and not (existing_incident and existing_incident.get("test")):

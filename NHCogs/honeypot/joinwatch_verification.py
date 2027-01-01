@@ -37,6 +37,7 @@ UNKNOWN_MEMBER = 10007
 MAX_ATTEMPTS = 2
 PREPARED_ENROLLMENT_CAPACITY = 32
 STARTUP_GRACE = timedelta(hours=24)
+TEST_LIFETIME = timedelta(days=1)
 log = logging.getLogger("red.Honeypot")
 
 
@@ -380,11 +381,13 @@ class JoinwatchVerification:
                 return VerificationResult("dry_run")
             now = datetime.now(timezone.utc)
             entry = dict(entry)
+            duration = timedelta(minutes=settings.get("joinwatch_auto_role_timer_minutes", 1440))
             if source == "test":
+                duration = TEST_LIFETIME
                 entry.update(test_round=1, test_count=test_count)
+            entry.setdefault("expires_at", (now + duration).isoformat())
             if moderator_id is not None:
                 entry["enrollment_moderator"] = moderator_id
-            entry.setdefault("expires_at", (now + timedelta(minutes=settings.get("joinwatch_auto_role_timer_minutes", 1440))).isoformat())
             entry.update(
                 {
                     "verification_state": "enrolling",
@@ -637,6 +640,16 @@ class JoinwatchVerification:
             self.preparation.forget((guild.id, user_id, entry["incident_id"], entry.get("failures", 0)))
         return False
 
+    async def _finished_check_result(self, member, entry, now):
+        if entry.get("verification_state") == "release_pending":
+            if entry.get("completion_outcome") == "expired":
+                return VerificationResult("test_expired")
+            return await self._release_locked(member, entry)
+        # The minute loop releases expired tests. An open question must stop immediately.
+        if joinwatch_state.test_expired(entry, now):
+            return VerificationResult("test_expired")
+        return None
+
     async def start(self, member, *, now=None) -> VerificationResult:  # noqa: PLR0911 - active incident guards precede session exposure
         now = now or datetime.now(timezone.utc)
         async with joinwatch_state.member_lock(self.cog, member.guild.id, member.id):
@@ -645,8 +658,8 @@ class JoinwatchVerification:
                 return self._result("complete_restricted" if entry.get("independent_restriction") else "complete", entry)
             if entry is None or not entry.get("captcha_enabled"):
                 return VerificationResult("unavailable")
-            if entry.get("verification_state") == "release_pending":
-                return await self._release_locked(member, entry)
+            if result := await self._finished_check_result(member, entry, now):
+                return result
             if member.bot or await self.cog._is_protected_member(member):
                 return self._result("protected", entry)
             if not entry.get("test") and datetime.fromisoformat(entry["expires_at"]) <= now:
@@ -697,8 +710,8 @@ class JoinwatchVerification:
                 or entry.get("stage", 0) != stage
             ):
                 return VerificationResult("stale")
-            if entry.get("verification_state") == "release_pending":
-                return await self._release_locked(member, entry)
+            if result := await self._finished_check_result(member, entry, now):
+                return result
             if entry.get("failures", 0) >= MAX_ATTEMPTS:
                 return self._result("locked", entry)
             if (
@@ -868,6 +881,8 @@ class JoinwatchVerification:
     @staticmethod
     def _completion_status(entry):
         outcome = entry.get("completion_outcome", "manual")
+        if outcome == "expired":
+            return discord_text("honeypot_joinwatch.verification.test_expired")
         if outcome == "failed":
             return discord_text(
                 "honeypot_joinwatch.verification.test_failed",
@@ -926,11 +941,13 @@ class JoinwatchVerification:
     async def _remove_restriction(self, member, role, entry):
         if self.cog._missing_role_assignment_permission(member.guild, role):
             return False
-        reason = (
-            discord_text("honeypot_joinwatch.verification.test_ended")
-            if entry.get("completion_outcome") == "failed"
-            else discord_text("honeypot_joinwatch.verification.account_verification_completed")
-        )
+        outcome = entry.get("completion_outcome")
+        if outcome == "expired":
+            reason = discord_text("honeypot_joinwatch.verification.test_expired")
+        elif outcome == "failed":
+            reason = discord_text("honeypot_joinwatch.verification.test_ended")
+        else:
+            reason = discord_text("honeypot_joinwatch.verification.account_verification_completed")
         try:
             await for_bot(self.cog.bot).run(Priority.ENFORCEMENT, member.remove_roles, role, reason=reason)
         except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError, OSError, asyncio.TimeoutError):
@@ -1083,7 +1100,7 @@ class JoinwatchVerification:
         if role_status is None:
             role_status = discord_text("honeypot_joinwatch.verification.not_confirmed")
             if entry.get("verification_state") == "active" or (role is not None and role in member.roles):
-                if not entry.get("test") and entry.get("verification_state") != "release_pending" and entry.get("expires_at"):
+                if entry.get("verification_state") != "release_pending" and entry.get("expires_at"):
                     deadline = int(datetime.fromisoformat(entry["expires_at"]).timestamp())
                     role_status = discord_text("honeypot_joinwatch.verification.role_applied_until", role_id=entry["role_id"], deadline=deadline)
                 else:
@@ -1298,22 +1315,68 @@ class JoinwatchVerification:
         except Exception:
             log.exception("Could not publish JoinWatch startup grace for guild %s", guild.id)
 
-    async def settle_history(self, guild, *, adopt=False):
+    async def _settle_test(self, guild, user_id, entry, now, *, adopt, store_name):
+        """Restore the fixed deadline or end an overdue test under the member lock."""
+        if adopt:
+            # Older tests stored an unused JoinWatch ban deadline.
+            start = entry.get("applied_at") or (entry.get("history") or {}).get("enrolled_at") or now.isoformat()
+            deadline = datetime.fromisoformat(start) + TEST_LIFETIME
+            entry.update(applied_at=start, expires_at=deadline.isoformat())
+        if not joinwatch_state.test_expired(entry, now):
+            await self.persist_history(guild, user_id, entry, store_name=store_name)
+            return
+        interrupted = store_name == "joinwatch_pending_role_assignments"
+        if interrupted:
+            # A restart or an uncertain Discord response can interrupt role assignment.
+            key = (guild.id, user_id)
+            planned = self._planned.get(key)
+            if planned and planned["incident_id"] == entry.get("incident_id"):
+                self._planned.pop(key)
+                self._forget_challenge(guild.id, user_id, entry)
+            active = await joinwatch_state.read_row(self.cog, guild, user_id, "pending_role")
+            if active:
+                # The active incident owns the role and handles its own release.
+                if active.get("incident_id") != entry.get("incident_id"):
+                    await self.finish(guild, user_id, entry, "expired", store_name=store_name)
+                return
+        # Persist release work before dropping an interrupted assignment or contacting Discord.
+        releasing = entry.get("verification_state") == "release_pending"
+        if not releasing:
+            entry.update(verification_state="release_pending", completion_outcome="expired")
+        if not releasing or interrupted or adopt or entry.get("history_events"):
+            await self.persist_history(guild, user_id, entry)
+        if interrupted:
+            await joinwatch_state.delete_pending_assignment(self.cog, guild, user_id)
+        confirmed, member = await self._confirm_membership(guild, user_id)
+        if not confirmed:
+            return
+        if member is None:
+            await self._finish_absent(guild, user_id, entry, "left")
+        # Waiting for dry run to end is not a new moderation action each minute.
+        elif not await self.cog.config.guild(guild).get_raw("dry_run"):
+            await self._release_locked(member, entry)
+
+    async def settle_history(self, guild, *, adopt=False, tests_only=False):
+        now = datetime.now(timezone.utc)
         open_cases = await joinwatch_state.open_maps(self.cog, guild)
         for store_name in ("joinwatch_pending_role_assignments", "joinwatch_pending_roles"):
             kind = joinwatch_state.kind_for_store(store_name)
             for user_id, saved in open_cases[kind].items():
-                if not (adopt or saved.get("history_terminal") or saved.get("history_events")
-                        or saved.get("punishment_started_at")):
+                needs_history = (
+                    adopt or saved.get("history_terminal") or saved.get("history_events") or saved.get("punishment_started_at")
+                )
+                if (tests_only or not needs_history) and not joinwatch_state.test_expired(saved, now):
                     continue
                 async with joinwatch_state.member_lock(self.cog, guild.id, int(user_id)):
                     current = await joinwatch_state.read_row(self.cog, guild, int(user_id), kind)
-                    if current is None:
+                    if current is None or (tests_only and not current.get("test")):
                         continue
                     entry = dict(current)
                     if entry.get("history_terminal"):
                         await self.finish(guild, int(user_id), entry,
                                           entry["history_terminal"], store_name=store_name)
+                    elif entry.get("test"):
+                        await self._settle_test(guild, int(user_id), entry, now, adopt=adopt, store_name=store_name)
                     elif entry.get("punishment_started_at"):
                         await self.recover_punishment(guild, int(user_id), entry, store_name=store_name)
                     else:

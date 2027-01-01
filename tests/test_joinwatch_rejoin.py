@@ -529,9 +529,11 @@ class JoinwatchRejoinTests(unittest.IsolatedAsyncioTestCase):
     async def test_present_test_rejoin_reapplies_without_public_counts(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
             runtime = _make_runtime(honeypot, random_delay=True)
+            started = datetime.now(timezone.utc) - timedelta(hours=1)
             runtime.pending_roles["200"] = {
                 "role_id": 501, "incident_id": "test", "test": True, "source": "test",
-                "expires_at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),
+                "applied_at": started.isoformat(),
+                "expires_at": (started + timedelta(days=1)).isoformat(),
             }
             runtime.cog._increment_stat = mock.AsyncMock()
             runtime.cog.bot.guilds = [runtime.guild]
@@ -541,8 +543,22 @@ class JoinwatchRejoinTests(unittest.IsolatedAsyncioTestCase):
                 await honeypot.joinwatch.joinwatch_auto_role_loop(runtime.cog)
             self.assertIn(runtime.role, runtime.member.roles)
             self.assertTrue(runtime.pending_roles["200"]["test"])
+            self.assertEqual(runtime.pending_roles["200"]["applied_at"], started.isoformat())
             runtime.cog._record_daily_stat.assert_not_awaited()
             runtime.cog._increment_stat.assert_not_awaited()
+
+    async def test_expired_test_is_not_reapplied_before_the_next_timer_tick(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            runtime = _make_runtime(honeypot, random_delay=False)
+            runtime.pending_roles["200"] = {
+                "role_id": 501, "incident_id": "test", "test": True, "source": "test",
+                "captcha_enabled": True, "verification_state": "active",
+                "expires_at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),
+            }
+            with _without_captcha_rendering_or_staff_alerts(honeypot, runtime.cog):
+                await runtime.cog.on_member_join(runtime.member)
+            runtime.member.add_roles.assert_not_awaited()
+            self.assertNotIn("200", runtime.pending_assignments)
 
     async def test_immediate_shadowban_records_daily_stat_before_lifetime_counter(self):
         with TemporaryDirectory() as directory:
