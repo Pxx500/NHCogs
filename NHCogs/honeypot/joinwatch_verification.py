@@ -1315,7 +1315,7 @@ class JoinwatchVerification:
         except Exception:
             log.exception("Could not publish JoinWatch startup grace for guild %s", guild.id)
 
-    async def _settle_test(self, guild, user_id, entry, now, *, adopt):
+    async def _settle_test(self, guild, user_id, entry, now, *, adopt, store_name):
         """Restore the fixed deadline or end an overdue test under the member lock."""
         if adopt:
             # Older tests stored an unused JoinWatch ban deadline.
@@ -1323,17 +1323,37 @@ class JoinwatchVerification:
             deadline = datetime.fromisoformat(start) + TEST_LIFETIME
             entry.update(applied_at=start, expires_at=deadline.isoformat())
         if not joinwatch_state.test_expired(entry, now):
-            await self.persist_history(guild, user_id, entry)
+            await self.persist_history(guild, user_id, entry, store_name=store_name)
             return
+        interrupted = store_name == "joinwatch_pending_role_assignments"
+        if interrupted:
+            # A restart or an uncertain Discord response can interrupt role assignment.
+            key = (guild.id, user_id)
+            planned = self._planned.get(key)
+            if planned and planned["incident_id"] == entry.get("incident_id"):
+                self._planned.pop(key)
+                self._forget_challenge(guild.id, user_id, entry)
+            active = await joinwatch_state.read_row(self.cog, guild, user_id, "pending_role")
+            if active:
+                # The active incident owns the role and handles its own release.
+                if active.get("incident_id") != entry.get("incident_id"):
+                    await self.finish(guild, user_id, entry, "expired", store_name=store_name)
+                return
+        # Persist release work before dropping an interrupted assignment or contacting Discord.
+        releasing = entry.get("verification_state") == "release_pending"
+        if not releasing:
+            entry.update(verification_state="release_pending", completion_outcome="expired")
+        if not releasing or interrupted or adopt or entry.get("history_events"):
+            await self.persist_history(guild, user_id, entry)
+        if interrupted:
+            await joinwatch_state.delete_pending_assignment(self.cog, guild, user_id)
         confirmed, member = await self._confirm_membership(guild, user_id)
         if not confirmed:
-            await self.persist_history(guild, user_id, entry)
-        elif member is None:
+            return
+        if member is None:
             await self._finish_absent(guild, user_id, entry, "left")
-        else:
-            if entry.get("verification_state") != "release_pending":
-                entry.update(verification_state="release_pending", completion_outcome="expired")
-                await self.persist_history(guild, user_id, entry)
+        # Waiting for dry run to end is not a new moderation action each minute.
+        elif not await self.cog.config.guild(guild).get_raw("dry_run"):
             await self._release_locked(member, entry)
 
     async def settle_history(self, guild, *, adopt=False, tests_only=False):
@@ -1342,10 +1362,10 @@ class JoinwatchVerification:
         for store_name in ("joinwatch_pending_role_assignments", "joinwatch_pending_roles"):
             kind = joinwatch_state.kind_for_store(store_name)
             for user_id, saved in open_cases[kind].items():
-                due = kind == "pending_role" and not adopt and joinwatch_state.test_expired(saved, now)
-                if not due and (tests_only or not (
+                needs_history = (
                     adopt or saved.get("history_terminal") or saved.get("history_events") or saved.get("punishment_started_at")
-                )):
+                )
+                if (tests_only or not needs_history) and not joinwatch_state.test_expired(saved, now):
                     continue
                 async with joinwatch_state.member_lock(self.cog, guild.id, int(user_id)):
                     current = await joinwatch_state.read_row(self.cog, guild, int(user_id), kind)
@@ -1355,8 +1375,8 @@ class JoinwatchVerification:
                     if entry.get("history_terminal"):
                         await self.finish(guild, int(user_id), entry,
                                           entry["history_terminal"], store_name=store_name)
-                    elif kind == "pending_role" and entry.get("test"):
-                        await self._settle_test(guild, int(user_id), entry, now, adopt=adopt)
+                    elif entry.get("test"):
+                        await self._settle_test(guild, int(user_id), entry, now, adopt=adopt, store_name=store_name)
                     elif entry.get("punishment_started_at"):
                         await self.recover_punishment(guild, int(user_id), entry, store_name=store_name)
                     else:

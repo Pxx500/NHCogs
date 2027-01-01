@@ -457,8 +457,12 @@ async def delete_pending_role(cog, guild: discord.Guild, member_id: int | str, *
 
 
 async def mark_manual_role_reason(cog, member, role_ids, *, remove=False) -> set[int]:
-    current = await read_row(cog, member.guild, member.id, "pending_role")
+    rows = await rows_for_member(cog, member.guild, member.id)
+    kind = "pending_role" if "pending_role" in rows else "pending_assignment"
+    current = rows.get(kind)
     if current is None or current.get("role_id") not in role_ids:
+        return set()
+    if kind == "pending_assignment" and not current.get("test"):
         return set()
     reasons = set(current.get("manual_role_reasons", []))
     added = {current["role_id"]} - reasons
@@ -467,7 +471,7 @@ async def mark_manual_role_reason(cog, member, role_ids, *, remove=False) -> set
     else:
         reasons.add(current["role_id"])
     current["manual_role_reasons"] = sorted(reasons)
-    await write_row(cog, member.guild, member.id, "pending_role", current)
+    await write_row(cog, member.guild, member.id, kind, current)
     return added
 
 
